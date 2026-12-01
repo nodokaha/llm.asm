@@ -120,8 +120,23 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
    - ビルド確認済み（2026-12-01）：`make -f Makefile.vmx hv-vmx` 完走、
      surgeon-vmx.elf 41KiB（surgeon 接続前は 37KiB）、警告は上流
      svm_asm.o 由来の1件のみ。実行（QEMU）はまだしていない
-6. QEMU ネスト VMX で Stage 1 検証（元の検証手順に対応。
-   その前に crash_mod の VMMCALL→VMCALL 差し替えが必要）
+6. QEMU ネスト VMX で Stage 1 検証（準備済み、実行は laptop で）：
+   - `guest/crash_mod/surgeon_crash_vmx.c`＋`Makefile.vmx`：
+     上流モジュールと差分は VMMCALL→VMCALL の3箇所と関数名・
+     表示ラベルのみ（diff で確認済み。vmcall=0F 01 C1 の
+     エンコーディングも実地確認）。CPUID ブランド照合は VMX 側も
+     同じ "Ring1Surgeon" を返すため無変更で通る。
+   - `scripts/build_verify_bundle_vmx.sh`：surgeon-vmx.elf＋
+     VMCALL 版 .ko 入り initramfs＋対象 vmlinuz から検証 ISO
+     （build/ring1-surgeon-vmx.iso）を構築。mkiso.sh は流用。
+   - `scripts/verify_stage1_vmx.py`：`-cpu host`、マーカーは本移植の
+     実出力に合わせた（起動バナーは initramfs の実文字列
+     "LINUX 5.15 GUEST"。上流 verify の期待文字列は現行 initramfs の
+     どこにも無い＝上流側も陳腐化している）。#DE の quotient=0
+     チェックと heals=3 の最終確認を追加。
+   - 残り：対象カーネル（vmlinuz＋同版 headers）の用意と laptop
+     での実行。laptop の nested／QEMU 有無はこの VM からは
+     ネットワーク制限で直接確認できていない。
 
 ## Stage 2 訓練システム（training-vmx/、2026-12-01 追加）
 
