@@ -226,8 +226,9 @@ bool linux_prepare_guest(const BootAssets *assets, LinuxGuestInit *init_out) {
 
     // Command line at CMDLINE_PA (0x00601000)
     const char *cmdline =
-        "console=tty0 console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 "
-        "nokaslr nr_cpus=1 nosmp noapic_debug rdinit=/init";
+        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 "
+        "nokaslr nr_cpus=1 nosmp noapic_debug rdinit=/init "
+        "initcall_blacklist=pm_check_save_msr";
     char *cmd_dst = (char *)(uintptr_t)CMDLINE_PA;
     hv_memset(cmd_dst, 0, 4096);
     hv_memcpy(cmd_dst, cmdline, hv_strlen(cmdline) + 1);

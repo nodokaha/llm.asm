@@ -29,10 +29,10 @@ echo "== [1/4] hypervisor (VMX) =="
 make -f Makefile.vmx hv-vmx
 
 echo "== [2/4] crash module (VMCALL) =="
-make -C guest/crash_mod -f Makefile.vmx
+make -C guest/crash_mod_vmx
 
 echo "== [3/4] initramfs =="
-bash scripts/build_initramfs.sh guest/crash_mod/surgeon_crash_vmx.ko build/initramfs.cpio.gz
+bash scripts/build_initramfs.sh guest/crash_mod_vmx/surgeon_crash_vmx.ko build/initramfs.cpio.gz
 
 echo "== [4/4] ISO =="
 bash scripts/mkiso.sh build/surgeon-vmx.elf guest/vmlinuz \

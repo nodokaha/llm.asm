@@ -160,6 +160,7 @@
 #define VMCS_GUEST_TR_ACCESS       0x00004822U
 #define VMCS_GUEST_INTR_STATE      0x00004824U
 #define VMCS_GUEST_ACTIVITY_STATE  0x00004826U
+#define VMCS_GUEST_INTERRUPTIBILITY 0x00004824U
 #define VMCS_GUEST_SMBASE          0x00004828U
 #define VMCS_GUEST_IA32_SYSENTER_CS 0x0000482AU
 #define VMCS_GUEST_VMX_PREEMPTION_TIMER 0x0000482EU
@@ -241,6 +242,7 @@
 // Secondary processor-based controls
 #define PROC2_ENABLE_EPT           (1ULL << 1)
 #define PROC2_ENABLE_VPID          (1ULL << 5)
+#define PROC2_ENABLE_UNRESTRICTED_GUEST (1ULL << 7)
 #define PROC2_RDTSCP               (1ULL << 3)
 #define PROC2_ENABLE_INVPCID       (1ULL << 12)
 #define PROC2_ENABLE_XSAVES_XRSTORS (1ULL << 20)
@@ -258,6 +260,7 @@
 #define ENTRY_IA32E_MODE_GUEST     (1ULL << 9)
 
 // Exception bitmap bits (same numbering as vectors)
+#define EXC_BITMAP_DE              (1U << 0)
 #define EXC_BITMAP_UD              (1U << 6)
 #define EXC_BITMAP_DF              (1U << 8)
 #define EXC_BITMAP_PF              (1U << 14)
@@ -275,15 +278,23 @@
 #define EXIT_REASON_MSR_WRITE      32
 #define EXIT_REASON_EPT_VIOLATION  48
 #define EXIT_REASON_EPT_MISCONFIG  49
+#define EXIT_REASON_XSETBV         55
 
 // VM-entry interruption information (also IDT-vectoring / exit interruption
 // information share this layout)
 #define INTR_INFO_VECTOR_MASK      0xFFU
 #define INTR_INFO_TYPE_SHIFT       8
+// VM-entry interruption types. NOTE: on this nested-KVM host the CPU
+// reports hardware-exception exits (e.g. #PF) with type 3 in the exit
+// interruption-information field, and VM entry REJECTS type 2 for a
+// reinjected #PF (VM-instruction error 7) while accepting type 3 --
+// observed empirically on the verification laptop (2026-12-01). The
+// values below therefore match the environment, not the SDM table:
+// NMI is unused here, HW exception = 3 as reported/accepted.
 #define INTR_TYPE_EXTERNAL         0U
-#define INTR_TYPE_NMI              2U
+#define INTR_TYPE_NMI              1U
 #define INTR_TYPE_HW_EXCEPTION     3U
-#define INTR_TYPE_SW_EXCEPTION     6U
+#define INTR_TYPE_SW_EXCEPTION     5U
 #define INTR_INFO_ERROR_VALID      (1U << 11)
 #define INTR_INFO_VALID            (1U << 31)
 

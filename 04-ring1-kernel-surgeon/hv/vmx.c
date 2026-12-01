@@ -15,6 +15,12 @@
 // instruction in guest memory and this file resumes at the same RIP, or
 // re-injects when the surgeon passes the fault back to Linux.
 // ============================================================================
+// DEBUG (first-launch bisect, 2026-12-01): intercept every exception
+// vector and halt on the first unexpected one, so a fault cascade that
+// ends in #DF reveals its root vector/RIP instead of the #DF only.
+// Set to 0 once early boot is clean.
+#define VMX_DEBUG_INTERCEPT_ALL 0
+
 #include "types.h"
 #include "vmx.h"
 
@@ -159,7 +165,22 @@ static void setup_vmcs(uint64_t entry_rip, uint64_t guest_cr3,
     uint32_t proc = adjust_controls(PROC_USE_MSR_BITMAPS | PROC_ACTIVATE_SECONDARY,
                                     true_msrs ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS
                                               : MSR_IA32_VMX_PROCBASED_CTLS);
-    uint32_t proc2 = adjust_controls(PROC2_ENABLE_EPT, MSR_IA32_VMX_PROCBASED_CTLS2);
+    // Unrestricted guest is required: the bzImage decompressor loads
+    // CR0 without PG (0x50033) while it builds its own page tables, and
+    // without UG that load raises #GP in non-root operation (guest CR0
+    // must satisfy IA32_VMX_CR0_FIXED0, PG included). SVM never needed
+    // an equivalent because it lets the guest own CR0 outright.
+    // INVPCID is enabled because the guest kernel uses it in
+    // __flush_tlb_all once PCID is active; without the control the
+    // instruction raises #UD in non-root operation and the surgeon
+    // (correctly) refuses to NOP anything but UD2.
+    // RDTSCP (bit 3) is required too: with it clear, RDTSCP/RDPID raise
+    // #UD in non-root operation, and the kernel's read_tsc uses RDTSCP
+    // (it first fires in the clocksource watchdog, in IRQ context).
+    uint32_t proc2 = adjust_controls(PROC2_ENABLE_EPT | PROC2_ENABLE_UNRESTRICTED_GUEST |
+                                     PROC2_ENABLE_INVPCID | PROC2_ENABLE_XSAVES_XRSTORS |
+                                     PROC2_RDTSCP,
+                                     MSR_IA32_VMX_PROCBASED_CTLS2);
     uint32_t exitc = adjust_controls(EXIT_HOST_ADDR_SPACE_SIZE | EXIT_SAVE_IA32_EFER |
                                      EXIT_LOAD_IA32_EFER | EXIT_SAVE_IA32_PAT | EXIT_LOAD_IA32_PAT,
                                      true_msrs ? MSR_IA32_VMX_TRUE_EXIT_CTLS
@@ -174,14 +195,31 @@ static void setup_vmcs(uint64_t entry_rip, uint64_t guest_cr3,
     vmwrite(VMCS_CTRL_EXIT, exitc);
     vmwrite(VMCS_CTRL_ENTRY, entryc);
 
-    vmwrite(VMCS_CTRL_EXCEPTION_BITMAP, EXC_BITMAP_UD | EXC_BITMAP_DF | EXC_BITMAP_PF);
+#if VMX_DEBUG_INTERCEPT_ALL
+    vmwrite(VMCS_CTRL_EXCEPTION_BITMAP, 0xFFFFFFFFU);
+#else
+    vmwrite(VMCS_CTRL_EXCEPTION_BITMAP, EXC_BITMAP_DE | EXC_BITMAP_UD | EXC_BITMAP_DF | EXC_BITMAP_PF);
+#endif
     vmwrite(VMCS_CTRL_PF_ERROR_MASK, 0);
     vmwrite(VMCS_CTRL_PF_ERROR_MATCH, 0);
     vmwrite(VMCS_CTRL_MSR_BITMAP, (uint64_t)(uintptr_t)g_msr_bitmap);
     vmwrite(VMCS_CTRL_EPTP, eptp);
     vmwrite(VMCS_CTRL_CR3_TARGET_COUNT, 0);
-    vmwrite(VMCS_CTRL_CR0_GUEST_HOST_MASK, 0);   // guest owns CR0/CR4: no CR exits
-    vmwrite(VMCS_CTRL_CR4_GUEST_HOST_MASK, 0);
+    // CR0: the guest owns it except ET/NE, which are host-owned via the
+    // mask. Unrestricted guest exempts only PE/PG from the FIXED0 check
+    // on CR0 loads; the decompressor's final mode switch loads
+    // CR0 = PG|PE (0x80000001, NE=0) and would #GP. With ET/NE masked,
+    // that load exits and is emulated: the real CR0 keeps ET/NE=1
+    // (harmless, the standard PC state) while the read shadow shows the
+    // guest the value it wrote.
+    vmwrite(VMCS_CTRL_CR0_GUEST_HOST_MASK, (1ULL << 4) | (1ULL << 5));
+    // CR4.VMXE is host-owned via the guest/host mask. The real guest CR4
+    // must keep VMXE=1 at all times in VMX operation (IA32_VMX_CR4_FIXED0
+    // = 0x2000 on the virtual CPU), but the guest kernel writes CR4 with
+    // VMXE=0 (e.g. 0x20, PAE only, in the decompressor) and would #GP.
+    // With bit 13 masked, such writes do not exit and do not change the
+    // real bit; the read shadow shows the guest its own value (VMXE=0).
+    vmwrite(VMCS_CTRL_CR4_GUEST_HOST_MASK, 1ULL << 13);
     vmwrite(VMCS_CTRL_CR0_READ_SHADOW, 0x80050033ULL);
     vmwrite(VMCS_CTRL_CR4_READ_SHADOW, 0x20ULL);
     vmwrite(VMCS_CTRL_EXIT_MSR_STORE_COUNT, 0);
@@ -240,7 +278,9 @@ static void setup_vmcs(uint64_t entry_rip, uint64_t guest_cr3,
 
     vmwrite(VMCS_GUEST_CR0, 0x80050033ULL);
     vmwrite(VMCS_GUEST_CR3, guest_cr3);
-    vmwrite(VMCS_GUEST_CR4, 0x20ULL);
+    // Real CR4 keeps VMXE=1 (FIXED0); the guest sees 0x20 via the read
+    // shadow and the guest/host mask owns the VMXE bit (see controls).
+    vmwrite(VMCS_GUEST_CR4, 0x2020ULL);
     vmwrite(VMCS_GUEST_DR7, 0x400ULL);
     vmwrite(VMCS_GUEST_IA32_EFER, 0xD01ULL);       // SCE|LME|LMA|NXE (SVME has no VMX twin)
     vmwrite(VMCS_GUEST_IA32_PAT, 0x0007040600070406ULL);
@@ -270,13 +310,76 @@ static uint32_t guest_cpl(void) {
     return (uint32_t)((vmread(VMCS_GUEST_SS_ACCESS) >> 5) & 3ULL);
 }
 
+// Store a guest GP register by its architectural number (see frame_reg).
+static void frame_set_reg(VmxFrame *f, uint32_t reg, uint64_t v) {
+    switch (reg) {
+    case 0:  f->rax = v; break;
+    case 1:  f->g.rcx = v; break;
+    case 2:  f->g.rdx = v; break;
+    case 3:  f->g.rbx = v; break;
+    case 4:  vmwrite(VMCS_GUEST_RSP, v); break;
+    case 5:  f->g.rbp = v; break;
+    case 6:  f->g.rsi = v; break;
+    case 7:  f->g.rdi = v; break;
+    case 8:  f->g.r8 = v; break;
+    case 9:  f->g.r9 = v; break;
+    case 10: f->g.r10 = v; break;
+    case 11: f->g.r11 = v; break;
+    case 12: f->g.r12 = v; break;
+    case 13: f->g.r13 = v; break;
+    case 14: f->g.r14 = v; break;
+    default: f->g.r15 = v; break;
+    }
+}
+
+// Fetch a guest GP register by its architectural number (as encoded in
+// the CR-access exit qualification). RSP lives in the VMCS, not the frame.
+static uint64_t frame_reg(VmxFrame *f, uint32_t reg) {
+    switch (reg) {
+    case 0:  return f->rax;
+    case 1:  return f->g.rcx;
+    case 2:  return f->g.rdx;
+    case 3:  return f->g.rbx;
+    case 4:  return vmread(VMCS_GUEST_RSP);
+    case 5:  return f->g.rbp;
+    case 6:  return f->g.rsi;
+    case 7:  return f->g.rdi;
+    case 8:  return f->g.r8;
+    case 9:  return f->g.r9;
+    case 10: return f->g.r10;
+    case 11: return f->g.r11;
+    case 12: return f->g.r12;
+    case 13: return f->g.r13;
+    case 14: return f->g.r14;
+    default: return f->g.r15;
+    }
+}
+
 static void reinject_exception(uint32_t vector, uint32_t type, bool has_err, uint32_t err) {
+    // Empirically established form on this nested-KVM host: type 3 for
+    // hardware exceptions, and the deliver-error-code bit is REQUIRED
+    // for #PF (dropping it, or using type 2, makes VM entry fail with
+    // VM-instruction error 7). See INTR_TYPE_HW_EXCEPTION in vmx.h.
     uint32_t info = INTR_INFO_VALID | (vector & INTR_INFO_VECTOR_MASK) |
                     (type << INTR_INFO_TYPE_SHIFT);
     if (has_err) info |= INTR_INFO_ERROR_VALID;
     vmwrite(VMCS_CTRL_ENTRY_INTR_INFO, info);
     vmwrite(VMCS_CTRL_ENTRY_EXCEPTION_ERROR, err);
     vmwrite(VMCS_CTRL_ENTRY_INSTR_LEN, 0);
+}
+
+// Software exceptions (INT3) need a valid VM-entry instruction length;
+// reinject_exception() writes 0, which VM entry rejects (instr_err=7),
+// and the exit-reported type (6) is not a valid entry type either.
+// Inject as a software exception with the exit instruction length.
+static void reinject_software_exception(uint32_t vector) {
+    uint64_t ilen = vmread(VMCS_RO_EXIT_INSTR_LEN);
+    if (ilen == 0 || ilen > 15) ilen = 1;
+    uint32_t info = INTR_INFO_VALID | (vector & INTR_INFO_VECTOR_MASK) |
+                    (INTR_TYPE_SW_EXCEPTION << INTR_INFO_TYPE_SHIFT);
+    vmwrite(VMCS_CTRL_ENTRY_INTR_INFO, info);
+    vmwrite(VMCS_CTRL_ENTRY_EXCEPTION_ERROR, 0);
+    vmwrite(VMCS_CTRL_ENTRY_INSTR_LEN, ilen);
 }
 
 // Gather everything the surgeon needs from the VMCS + exit frame.
@@ -295,6 +398,63 @@ static void fill_fault_info(VmxFrame *f, VmxFaultInfo *info, uint32_t vector,
     info->cpl = guest_cpl();
 }
 
+// Dump the full guest state + the virtual CPU's FIXED constraints after a
+// VM-entry failure (exit reason bit 31). Entry checks do not identify the
+// offending field, so this is the bisect tool for first-launch debugging.
+static void dump_entry_failure(void) {
+    static const struct { const char *name; uint32_t sel, base, limit, acc; } segs[] = {
+        { "CS",   VMCS_GUEST_CS_SEL,   VMCS_GUEST_CS_BASE,   VMCS_GUEST_CS_LIMIT,   VMCS_GUEST_CS_ACCESS },
+        { "SS",   VMCS_GUEST_SS_SEL,   VMCS_GUEST_SS_BASE,   VMCS_GUEST_SS_LIMIT,   VMCS_GUEST_SS_ACCESS },
+        { "DS",   VMCS_GUEST_DS_SEL,   VMCS_GUEST_DS_BASE,   VMCS_GUEST_DS_LIMIT,   VMCS_GUEST_DS_ACCESS },
+        { "ES",   VMCS_GUEST_ES_SEL,   VMCS_GUEST_ES_BASE,   VMCS_GUEST_ES_LIMIT,   VMCS_GUEST_ES_ACCESS },
+        { "FS",   VMCS_GUEST_FS_SEL,   VMCS_GUEST_FS_BASE,   VMCS_GUEST_FS_LIMIT,   VMCS_GUEST_FS_ACCESS },
+        { "GS",   VMCS_GUEST_GS_SEL,   VMCS_GUEST_GS_BASE,   VMCS_GUEST_GS_LIMIT,   VMCS_GUEST_GS_ACCESS },
+        { "LDTR", VMCS_GUEST_LDTR_SEL, VMCS_GUEST_LDTR_BASE, VMCS_GUEST_LDTR_LIMIT, VMCS_GUEST_LDTR_ACCESS },
+        { "TR",   VMCS_GUEST_TR_SEL,   VMCS_GUEST_TR_BASE,   VMCS_GUEST_TR_LIMIT,   VMCS_GUEST_TR_ACCESS },
+    };
+    kprintf("[VMX] CR0_FIXED0=0x%lx FIXED1=0x%lx CR4_FIXED0=0x%lx FIXED1=0x%lx\n",
+            read_msr(MSR_IA32_VMX_CR0_FIXED0), read_msr(MSR_IA32_VMX_CR0_FIXED1),
+            read_msr(MSR_IA32_VMX_CR4_FIXED0), read_msr(MSR_IA32_VMX_CR4_FIXED1));
+    kprintf("[VMX] GUEST CR0=0x%lx CR3=0x%lx CR4=0x%lx EFER=0x%lx DR7=0x%lx RFLAGS=0x%lx\n",
+            vmread(VMCS_GUEST_CR0), vmread(VMCS_GUEST_CR3), vmread(VMCS_GUEST_CR4),
+            vmread(VMCS_GUEST_IA32_EFER), vmread(VMCS_GUEST_DR7), vmread(VMCS_GUEST_RFLAGS));
+    kprintf("[VMX] GUEST RIP=0x%lx RSP=0x%lx PAT=0x%lx DEBUGCTL=0x%lx ACT=0x%lx INTR=0x%lx\n",
+            vmread(VMCS_GUEST_RIP), vmread(VMCS_GUEST_RSP), vmread(VMCS_GUEST_IA32_PAT),
+            vmread(VMCS_GUEST_IA32_DEBUGCTL), vmread(VMCS_GUEST_ACTIVITY_STATE),
+            vmread(VMCS_GUEST_INTR_STATE));
+    kprintf("[VMX] GDTR base=0x%lx limit=0x%lx IDTR base=0x%lx limit=0x%lx ENTRY=0x%lx PROC=0x%lx PROC2=0x%lx EPTP=0x%lx\n",
+            vmread(VMCS_GUEST_GDTR_BASE), vmread(VMCS_GUEST_GDTR_LIMIT),
+            vmread(VMCS_GUEST_IDTR_BASE), vmread(VMCS_GUEST_IDTR_LIMIT),
+            vmread(VMCS_CTRL_ENTRY), vmread(VMCS_CTRL_PROC_BASED),
+            vmread(VMCS_CTRL_PROC_BASED2), vmread(VMCS_CTRL_EPTP));
+    for (unsigned i = 0; i < sizeof(segs) / sizeof(segs[0]); i++) {
+        kprintf("[VMX] %s sel=0x%lx base=0x%lx limit=0x%lx ar=0x%lx\n", segs[i].name,
+                vmread(segs[i].sel), vmread(segs[i].base),
+                vmread(segs[i].limit), vmread(segs[i].acc));
+    }
+}
+
+// Keep the guest-mode fields consistent before every resume. The guest
+// (decompressor, then the extracted kernel's startup code) walks through
+// long mode -> paging off -> 32-bit protected mode and back, changing
+// CR0.PG and EFER.LME without any exit (CR0/CR4 masks are 0). EFER.LMA
+// is processor status on hardware (active iff LME=1 and CR0.PG=1), but
+// in the VMCS field it can go stale across those transitions, and the
+// "IA32e-mode guest" entry control must always agree with it, or the
+// next VM entry fails with reason 33. Recompute both from the saved
+// guest CR0/EFER on every exit.
+static void sync_guest_mode(void) {
+    uint64_t cr0  = vmread(VMCS_GUEST_CR0);
+    uint64_t efer = vmread(VMCS_GUEST_IA32_EFER);
+    bool lma = (efer & (1ULL << 8)) && (cr0 & (1ULL << 31));   // LME && PG
+    uint64_t want_efer = lma ? (efer | (1ULL << 10)) : (efer & ~(1ULL << 10));
+    if (want_efer != efer) vmwrite(VMCS_GUEST_IA32_EFER, want_efer);
+    uint64_t entry = vmread(VMCS_CTRL_ENTRY);
+    uint64_t want_entry = lma ? (entry | ENTRY_IA32E_MODE_GUEST)
+                              : (entry & ~ENTRY_IA32E_MODE_GUEST);
+    if (want_entry != entry) vmwrite(VMCS_CTRL_ENTRY, want_entry);
+}
+
 int vmx_handle_exit(VmxFrame *f) {
     uint32_t reason_field = (uint32_t)vmread(VMCS_RO_EXIT_REASON);
     uint32_t reason = reason_field & 0xFFFFU;
@@ -302,8 +462,10 @@ int vmx_handle_exit(VmxFrame *f) {
         kprintf("[VMX] FATAL: VM-entry failure reason=%u instr_err=%lu RIP=0x%lx\n",
                 reason, (uint64_t)(uint32_t)vmread(VMCS_RO_VM_INSTRUCTION_ERROR),
                 vmread(VMCS_GUEST_RIP));
+        dump_entry_failure();
         return 1;
     }
+    sync_guest_mode();
 
     switch (reason) {
     case EXIT_REASON_EXCEPTION_NMI: {
@@ -312,6 +474,28 @@ int vmx_handle_exit(VmxFrame *f) {
         uint32_t type = (info >> INTR_INFO_TYPE_SHIFT) & 7U;
         bool has_err = (info & INTR_INFO_ERROR_VALID) != 0;
         uint32_t err = (uint32_t)vmread(VMCS_RO_EXIT_INTR_ERROR);
+
+        kprintf("[VMX] EXC vec=%u type=%u err=0x%x RIP=0x%lx RSP=0x%lx qual=0x%lx CPL=%u\n",
+                vector, type, err, vmread(VMCS_GUEST_RIP), vmread(VMCS_GUEST_RSP),
+                vmread(VMCS_RO_EXIT_QUALIFICATION), guest_cpl());
+#if VMX_DEBUG_INTERCEPT_ALL
+        {
+            uint64_t gcr3 = vmread(VMCS_GUEST_CR3);
+            uint8_t ibytes[16];
+            uint64_t sq[4] = {0, 0, 0, 0};
+            bool ok_i = guest_read_gva(gcr3, vmread(VMCS_GUEST_RIP), ibytes, sizeof(ibytes));
+            bool ok_s = guest_read_gva(gcr3, vmread(VMCS_GUEST_RSP), sq, sizeof(sq));
+            kprintf("[VMX] EXC CR3=0x%lx GDTR=0x%lx/0x%lx IDTR=0x%lx/0x%lx bytes@RIP(%s)=",
+                    gcr3, vmread(VMCS_GUEST_GDTR_BASE), vmread(VMCS_GUEST_GDTR_LIMIT),
+                    vmread(VMCS_GUEST_IDTR_BASE), vmread(VMCS_GUEST_IDTR_LIMIT),
+                    ok_i ? "ok" : "ng");
+            if (ok_i) for (unsigned i = 0; i < sizeof(ibytes); i++) kprintf(" %02x", ibytes[i]);
+            kprintf(" stack(%s)=0x%lx 0x%lx 0x%lx 0x%lx\n", ok_s ? "ok" : "ng",
+                    sq[0], sq[1], sq[2], sq[3]);
+            kprintf("[VMX] EXC RAX=0x%lx RBX=0x%lx RCX=0x%lx RDX=0x%lx RSI=0x%lx RDI=0x%lx RBP=0x%lx\n",
+                    f->rax, f->g.rbx, f->g.rcx, f->g.rdx, f->g.rsi, f->g.rdi, f->g.rbp);
+        }
+#endif
 
         if (vector == 14) {   // #PF
             uint64_t cr2 = vmread(VMCS_RO_EXIT_QUALIFICATION);
@@ -347,10 +531,18 @@ int vmx_handle_exit(VmxFrame *f) {
             return 0;
         }
         if (vector == 8) {   // #DF: nothing sane to hand back to
-            kprintf("[VMX] FATAL: guest #DF at RIP=0x%lx\n", vmread(VMCS_GUEST_RIP));
+            kprintf("[VMX] FATAL: guest #DF at RIP=0x%lx RSP=0x%lx GDTR=0x%lx/0x%lx IDTR=0x%lx/0x%lx\n",
+                    vmread(VMCS_GUEST_RIP), vmread(VMCS_GUEST_RSP),
+                    vmread(VMCS_GUEST_GDTR_BASE), vmread(VMCS_GUEST_GDTR_LIMIT),
+                    vmread(VMCS_GUEST_IDTR_BASE), vmread(VMCS_GUEST_IDTR_LIMIT));
             return 1;
         }
-        reinject_exception(vector, type, has_err, err);
+#if VMX_DEBUG_INTERCEPT_ALL
+        kprintf("[VMX] DEBUG: unexpected exception vec=%u has_err=%u (reinjecting, diagnostic run)\n",
+                vector, has_err ? 1U : 0U);
+#endif
+        if (vector == 3) reinject_software_exception(vector);
+        else reinject_exception(vector, type, has_err, err);
         return 0;
     }
 
@@ -389,9 +581,11 @@ int vmx_handle_exit(VmxFrame *f) {
                 f->g.rdx = (uint32_t)(v >> 32);
             } else {
                 uint64_t v = ((uint64_t)(uint32_t)f->g.rdx << 32) | (uint32_t)f->rax;
-                // LMA is read-only status on real hardware; VM-entry checks
-                // it against IA-32e mode, so keep it set like SVME was kept.
-                vmwrite(VMCS_GUEST_IA32_EFER, v | (1ULL << 10));
+                // LMA is read-only status (active iff LME && CR0.PG);
+                // sync_guest_mode recomputes it, so store the guest's
+                // value with LMA masked out and let the sync set it.
+                vmwrite(VMCS_GUEST_IA32_EFER, v & ~(1ULL << 10));
+                sync_guest_mode();
             }
         } else {
             // Only EFER is bitmap-intercepted, so this is unreachable in
@@ -405,6 +599,59 @@ int vmx_handle_exit(VmxFrame *f) {
                 write_msr(msr, v);
             }
         }
+        advance_rip();
+        return 0;
+    }
+
+    case EXIT_REASON_CR_ACCESS: {
+        uint64_t qual = vmread(VMCS_RO_EXIT_QUALIFICATION);
+        uint32_t cr   = (uint32_t)(qual & 0xFU);
+        uint32_t type = (uint32_t)((qual >> 4) & 0x3U);
+        uint32_t reg  = (uint32_t)((qual >> 8) & 0xFU);
+        // Exit qualification access type: 0 = MOV to CR (write),
+        // 1 = MOV from CR (read), 2 = CLTS, 3 = LMSW.
+        if (type == 0 && (cr == 0 || cr == 4)) {   // write touching host-owned bits
+            uint64_t v = frame_reg(f, reg);
+            uint32_t field  = (cr == 0) ? VMCS_GUEST_CR0 : VMCS_GUEST_CR4;
+            uint32_t shadow = (cr == 0) ? VMCS_CTRL_CR0_READ_SHADOW : VMCS_CTRL_CR4_READ_SHADOW;
+            uint64_t mask   = (cr == 0) ? ((1ULL << 4) | (1ULL << 5)) : (1ULL << 13);
+            uint64_t cur = vmread(field);
+            vmwrite(shadow, v);
+            vmwrite(field, (v & ~mask) | (cur & mask));
+            sync_guest_mode();   // CR0.PG may have flipped the LMA state
+            advance_rip();
+            return 0;
+        }
+        if (type == 1 && (cr == 0 || cr == 4)) {   // read: answer from the read shadow
+            uint32_t shadow = (cr == 0) ? VMCS_CTRL_CR0_READ_SHADOW : VMCS_CTRL_CR4_READ_SHADOW;
+            frame_set_reg(f, reg, vmread(shadow));
+            advance_rip();
+            return 0;
+        }
+        kprintf("[VMX] FATAL: unhandled CR access qual=0x%lx RIP=0x%lx\n",
+                qual, vmread(VMCS_GUEST_RIP));
+        return 1;
+    }
+
+    case EXIT_REASON_XSETBV: {
+        // XSETBV always exits in non-root operation; the kernel uses it
+        // to program XCR0 during xstate setup. Emulate it: only XCR0 is
+        // addressable, the value must keep the x87 bit and stay within
+        // the host-supported feature mask (CPUID 0xD.0 EAX:EDX). XCR0 is
+        // not part of the VMCS, so executing the write here programs the
+        // physical register the guest will keep using; the HV itself is
+        // built without SSE/AVX and never touches xstate.
+        uint32_t idx = (uint32_t)f->g.rcx;
+        uint64_t val = ((uint64_t)(uint32_t)f->g.rdx << 32) | (uint32_t)f->rax;
+        uint32_t ha, hb, hc, hd;
+        cpuid_raw(0xD, 0, &ha, &hb, &hc, &hd);
+        uint64_t host_mask = ((uint64_t)hd << 32) | ha;
+        if (idx != 0 || (val & ~host_mask) != 0 || (val & 1ULL) == 0 ||
+            (((val & 0x4ULL) != 0) && ((val & 0x2ULL) == 0))) {   // AVX requires SSE
+            reinject_exception(13, INTR_TYPE_HW_EXCEPTION, false, 0);
+            return 0;
+        }
+        __asm__ volatile ("xsetbv" : : "c"(idx), "a"((uint32_t)val), "d"((uint32_t)(val >> 32)));
         advance_rip();
         return 0;
     }
@@ -482,6 +729,20 @@ void vmx_run_guest(uint64_t entry_rip, uint64_t boot_params_pa,
     write_cr0(cr0);
     uint64_t cr4 = (read_cr4() | read_msr(MSR_IA32_VMX_CR4_FIXED0)) & read_msr(MSR_IA32_VMX_CR4_FIXED1);
     write_cr4(cr4 | CR4_VMXE);
+
+    // The HV emulates the guest's XSETBV, which means executing XSETBV
+    // in root mode -- and that is only legal with CR4.OSXSAVE set in the
+    // HV's own CR4 (the boot CR4 does not set it). Without it the first
+    // guest XSETBV faults inside the handler and resets the machine.
+    // OSFXSR/OSXMMEXCPT go with it. CPUID 1 ECX bit 26 = XSAVE present.
+    {
+        uint32_t a, b, c, d;
+        cpuid_raw(1, 0, &a, &b, &c, &d);
+        if (c & (1U << 26)) {
+            uint64_t hcr4 = read_cr4() | (1ULL << 9) | (1ULL << 10) | (1ULL << 18);
+            write_cr4(hcr4 & read_msr(MSR_IA32_VMX_CR4_FIXED1));
+        }
+    }
 
     uint32_t rev_id = (uint32_t)(read_msr(MSR_IA32_VMX_BASIC) & 0x7FFFFFFFULL);
     hv_memset(g_vmxon_region, 0, sizeof(g_vmxon_region));

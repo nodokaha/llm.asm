@@ -73,7 +73,7 @@ uint32_t surgeon_vmx_get_heal_count(void) {
 
 void surgeon_vmx_set_hint(const VmxContextHint *hint) {
     if (hint && hint->magic == 0x52314854U) {   // "R1HT", same as SVM build
-        g_hint = *hint;
+        hv_memcpy(&g_hint, hint, sizeof(g_hint));
         g_hint_active = true;
     } else {
         g_hint_active = false;
@@ -132,7 +132,6 @@ int surgeon_vmx_handle_fault(const VmxFaultInfo *info, GuestRegs *regs) {
         kprintf("[SURGEON-VMX] Cannot translate RIP GVA 0x%016lx\n", info->rip_gva);
         return VMX_SURGEON_PASS;
     }
-
     uint8_t orig_bytes[16];
     hv_memset(orig_bytes, 0, sizeof(orig_bytes));
     if (!guest_read_gva(info->guest_cr3, info->rip_gva, orig_bytes, 15)) {
@@ -140,12 +139,11 @@ int surgeon_vmx_handle_fault(const VmxFaultInfo *info, GuestRegs *regs) {
             return VMX_SURGEON_PASS;
         }
     }
-
     // Consume a pending context hint, like surgeon.c does.
     VmxContextHint hint;
     bool have_hint = g_hint_active;
     if (have_hint) {
-        hint = g_hint;
+        hv_memcpy(&hint, &g_hint, sizeof(hint));
         g_hint_active = false;
     } else {
         hv_memset(&hint, 0, sizeof(hint));

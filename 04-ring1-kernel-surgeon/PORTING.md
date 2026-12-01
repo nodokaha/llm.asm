@@ -121,11 +121,15 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
      surgeon-vmx.elf 41KiB（surgeon 接続前は 37KiB）、警告は上流
      svm_asm.o 由来の1件のみ。実行（QEMU）はまだしていない
 6. QEMU ネスト VMX で Stage 1 検証（準備済み、実行は laptop で）：
-   - `guest/crash_mod/surgeon_crash_vmx.c`＋`Makefile.vmx`：
+   - `guest/crash_mod_vmx/`（surgeon_crash_vmx.c＋Makefile）：
      上流モジュールと差分は VMMCALL→VMCALL の3箇所と関数名・
      表示ラベルのみ（diff で確認済み。vmcall=0F 01 C1 の
      エンコーディングも実地確認）。CPUID ブランド照合は VMX 側も
-     同じ "Ring1Surgeon" を返すため無変更で通る。
+     同じ "Ring1Surgeon" を返すため無変更で通る。専用ディレクトリ
+     なのは、kbuild がモジュール側の `Makefile` という名前の
+     ファイルしか読まず、上流モジュールと同居させると VMMCALL 版を
+     静かにビルドしてしまうため。Ubuntu 5.15.0-185-generic の
+     headers でビルド成功済み（vermagic 一致を確認）。
    - `scripts/build_verify_bundle_vmx.sh`：surgeon-vmx.elf＋
      VMCALL 版 .ko 入り initramfs＋対象 vmlinuz から検証 ISO
      （build/ring1-surgeon-vmx.iso）を構築。mkiso.sh は流用。
@@ -134,9 +138,11 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
      "LINUX 5.15 GUEST"。上流 verify の期待文字列は現行 initramfs の
      どこにも無い＝上流側も陳腐化している）。#DE の quotient=0
      チェックと heals=3 の最終確認を追加。
-   - 残り：対象カーネル（vmlinuz＋同版 headers）の用意と laptop
-     での実行。laptop の nested／QEMU 有無はこの VM からは
-     ネットワーク制限で直接確認できていない。
+   - 対象カーネルは用意済み：Ubuntu 5.15.0-185.195 の
+     linux-image-unsigned（vmlinuz）と linux-headers を deb から
+     展開し、.ko のビルドまで完了。残りは ISO 構築と QEMU 実行を
+     laptop で行うこと。laptop へは直接 SSH が塞がれており、
+     スマホ踏み台（tailnet 経由）の接続承認待ちが現在の関門。
 
 ## Stage 2 訓練システム（training-vmx/、2026-12-01 追加）
 
@@ -158,3 +164,54 @@ surgeon を正とし、判断表に無い未知フォルトだけ LLM に相談�
 - 未実行。クラウドでの初回実行と、ハイパーバイザ側の LLM 統合
   （llm_engine の VMX 接続、EPT へのモデルアリーナ追加）は
   手順6の後。
+
+## 手順6 完了（2026-12-01 深夜、laptop 上の nested KVM で検証通過）
+
+`[VERIFY-VMX] ALL STAGE 1 VMX CHECKS PASSED!` — 全マーカー合格：
+ゲスト起動、VMCALL ステータス（sig=0x4f4b5f52494e4731、heals=0）、
+#PF/#UD/#DE の迎撃と生存（INTERCEPT #1〜#3、#DE は quotient=0）、
+最終 heals=3、ゲスト生存（ALIVE_UPTIME）。Stage 1 の VMX 移植は
+これで実証完了。
+
+通過までに潰した実バグ（すべて files/ 側に反映済み）：
+- surgeon_vmx.c の構造体代入が memcpy を呼び freestanding 環境で
+  リンク失敗 → hv_memcpy に置換。
+- 例外ビットマップに #DE（bit 0）が無かった（上流 VMCB は迎撃する）。
+- ゲスト CR4 は VMXE を立てて VMLAUNCH（FIXED0=0x2000）。
+- 非制限ゲスト（unrestricted guest）有効化。あわせて CR0 は
+  ET/NE、CR4 は VMXE をホスト所有マスク＋CR アクセス exit の
+  エミュレーションで処理し、sync_guest_mode() で LMA と
+  IA-32e モードゲスト bit を実状態に追随させる。
+- proc2 に INVPCID / RDTSCP / XSAVES-XRSTORS を追加。XSETBV exit
+  ハンドラ新設（XCR0 検証＋物理 xsetbv）。HV 自身の CR4 に
+  OSXSAVE 等が無くハンドラ内 xsetbv が root で落ちてリセット
+  ループした件も修正（vmx_run_guest で XSAVE 系 bit を立てる）。
+- この nested 環境のイベント注入の実測仕様：#PF の exit は
+  type=3 で報告され、再注入も type=3＋エラーコード bit 必須
+  （type=2 や bit 落としは VM entry error 7）。#BP（int3）の
+  再注入は software exception（type=5）＋VM-entry instruction
+  length が必要（reinject_software_exception() を新設）。
+
+検証環境まわりの2件（HV 本体のバグではない）：
+- **DMI 不在と pm_check_save_msr**：OVMF+multiboot2 経由の起動では
+  ゲストに DMI テーブルが見えない（"DMI not present or invalid."）。
+  linux_boot.c が MB2 の EFI systab タグ（type 7）を拾わず
+  boot_params の efi_info を埋めないためで、OVMF はレガシー
+  F セグメントに SMBIOS アンカーを置かない。SeaBIOS の対照起動
+  では DMI が見え、無事だった。この状態で device_initcall の
+  pm_check_save_msr（中身は dmi_check_system のみ）を実行すると
+  ゲストが triple fault で無言リセットする（initcall_blacklist で
+  特定。理由の最終メカニズムは未確定）。当面の対処としてゲスト
+  cmdline に `initcall_blacklist=pm_check_save_msr` を入れた
+  （linux_boot.c はこれにより移植側の改変ファイルになった）。
+  DMI 欠落自体の恒常対策（EFI 情報の伝播）は今後の課題。
+- **initramfs の busybox は静的リンク必須**：Guix の busybox は
+  動的リンク（INTERP がストアの ld.so）で、initramfs 内に
+  ローダが無く /init が ENOENT で落ちる（対照起動でも再現）。
+  laptop 側で Ubuntu の busybox-static（1.30.1-7ubuntu3）を
+  取得し、build_initramfs.sh のコピー元を差し替えて解決
+  （laptop ローカルの適応。正本スクリプト側は未変更）。
+
+残件：この節の内容を含む手順4〜6の蓄積分はまだフォーク未 push
+（清涼の合図＋承認カード待ち）。guest/crash_mod_vmx/ への再編も
+同梱する。
