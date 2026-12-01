@@ -22,6 +22,11 @@
 bits 64
 section .text
 
+; Mark the stack non-executable, like the other asm units; without this
+; the linker warns "missing .note.GNU-stack section" for this object.
+section .note.GNU-stack noalloc noexec nowrite progbits
+section .text
+
 extern vmx_handle_exit          ; int vmx_handle_exit(VmxFrame *frame)
 extern vmx_resume_failed        ; void vmx_resume_failed(void) -- never returns
 

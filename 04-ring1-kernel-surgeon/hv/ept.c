@@ -66,7 +66,10 @@ void ept_invalidate(uint64_t eptp) {
     struct invept_desc desc;
     desc.eptp = eptp;
     desc.reserved = 0;
-    __asm__ volatile ("invept %0, %1" : : "r"((uint64_t)1), "m"(desc) : "cc", "memory");
+    // AT&T operand order is memory first: INVEPT desc(m128), type(r64).
+    // (Register-first, as in Intel syntax, fails GAS with an operand
+    // size mismatch — found by the first build check, 2026-12-01.)
+    __asm__ volatile ("invept %0, %1" : : "m"(desc), "r"((uint64_t)1) : "cc", "memory");
 }
 
 uint64_t ept_init(uint64_t fb_addr, uint64_t fb_size) {

@@ -49,7 +49,13 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
 4. `hv/ept.c` — EPT 構築（0..4GiB 1:1、HV 領域は不許可、FB/MMIO は UC）（済。
    中間エントリにも R/W/X が要る、葉にメモリ種別を持つ、戻り値は EPTP、
    という NPT との差分を反映。ゲスト側ページテーブル読みは npt.c と同一）
-5. `hv/main.c` の差し替え — SVM 有効化部を VMX 有効化に置換した移植版
+5. `hv/main_vmx.c` — `hv/main.c` の差し替え（済。SVM 有効化部を VMX に置換し、
+   SMP 初期化と LLM 初期化を落とした Stage 1 版。`hv_main` を提供するので
+   元の `main.o` とは排他）
+6. `Makefile.vmx` — VMX 側の配線（済。元 Makefile と同フラグで
+   `build/surgeon-vmx.elf` を作る。`svm_asm.o` は汎用ヘルパ
+   （read_msr/write_msr/cpuid_raw/flush_host_tlb）用に残し、svm_vmrun は
+   デッドコード。npt/smp/llm_engine/surgeon は外してある）
 
 実装メモ（vmx.c / vmx_asm.asm）：
 - GPR は VMCS に無いので、VM-exit スタブが出口スタック上に VmxFrame
@@ -72,12 +78,22 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
   近年のカーネルでは既定で有効なことが多い（要確認： 
   /sys/module/kvm_intel/parameters/nested）。
 
+ビルド確認メモ（main_vmx.c＋Makefile.vmx、2026-12-01）：
+- 初回ビルドで `ept.c` の `ept_invalidate` がアセンブルエラー
+  （invept のオペランド順）。AT&T 形式ではメモリ側が先
+  （`invept %0, %1` ＝ m(desc), r(type)）が正しく、修正済み。
+- 修正後に `make -f Makefile.vmx hv-vmx` が完走：`surgeon-vmx.elf`
+  37KiB、エントリ 0x200040、警告は上流 `svm_asm.o` の
+  .note.GNU-stack 欠落のみ（vmx_asm.asm 側は注記セクションを追加済み）。
+- ビルドはコンパイル／リンクの確認まで。ELF の実行（QEMU 起動）は
+  手順6で、清涼の明示の合図が出てから行う。
+
 ## 手順
 
 1. [済] 設計メモ＋vmx.h
-2. [済] vmx_asm.asm＋vmx.c（VMXON→VMCS→VMLAUNCH と VM-exit ループ。
-   ビルド確認は ept.c が揃ってから）
-3. [済] ept.c（NPT の置き換え。隠し領域の実地確認はビルド・起動時に）
-4. VM-exit ディスパッチ（CPUID/MSR の透過処理）
-5. 例外横取り＋Stage 1 パッチ（#PF/#UD → NOP → 生存）
+2. [済] vmx_asm.asm＋vmx.c（VMXON→VMCS→VMLAUNCH と VM-exit ループ）
+3. [済] ept.c（NPT の置き換え。隠し領域の実地確認は起動時に）
+4. [済] main_vmx.c＋Makefile.vmx＋初回ビルド確認（surgeon-vmx.elf 生成）
+5. 例外横取り＋Stage 1 パッチ（surgeon.c の VMX 接続。
+   vmx_fault_hook → surgeon_handle_fault 相当。#PF/#UD → NOP → 生存）
 6. QEMU ネスト VMX で Stage 1 検証（元の検証手順に対応）
