@@ -122,3 +122,24 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
      svm_asm.o 由来の1件のみ。実行（QEMU）はまだしていない
 6. QEMU ネスト VMX で Stage 1 検証（元の検証手順に対応。
    その前に crash_mod の VMMCALL→VMCALL 差し替えが必要）
+
+## Stage 2 訓練システム（training-vmx/、2026-12-01 追加）
+
+Stage 1 の先の話として、軽量 LLM をクラウドで訓練する一式を用意した
+（詳細は `training-vmx/README.md`）。方針はハイブリッド：決定的
+surgeon を正とし、判断表に無い未知フォルトだけ LLM に相談、提案
+パッチは検証器が許可した型だけ通す。
+
+- ベースは MiniCPM5-1B（Q4_K_M で約0.7GiB、laptop の 8GB に
+  ゲスト 2GiB と合わせて収まる見込み）。llm_engine が寸法を
+  ヘッダから読む作り＋BPE の前提が同系統で揃うため。
+- 上流パイプライン（DeepSeek 教師＋KVM 検証フィルタ→LoRA SFT→
+  LoRA GRPO→eval→GGUF→.r1m）を流用し、差分はモデル 1B 化・
+  GPU 1枚化・出力名のみ。config は `training-vmx/configs/`。
+- 実行基盤の条件は GPU より先に **/dev/kvm**（検証器が
+  `accel=kvm` ベタ書き）。Oracle はネスト可シェイプかベアメタル、
+  Akamai はネスト非対応のため SFT まで。setup_instance.sh の
+  先頭ゲートで判定する。
+- 未実行。クラウドでの初回実行と、ハイパーバイザ側の LLM 統合
+  （llm_engine の VMX 接続、EPT へのモデルアリーナ追加）は
+  手順6の後。
