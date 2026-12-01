@@ -10,9 +10,10 @@
 //     bits and answers the 0x40000000 brand leaf with "Ring1Surgeon".
 //   * #PF/#UD/#DE at CPL 0 are the surgeon's business; everything else is
 //     re-injected untouched.
-// Stage 1 scope of this file: boot + transparent exits. The CPL-0 fault
-// hook (vmx_fault_hook) still re-injects; wiring it to surgeon.c is the
-// step that follows EPT, together with the surgeon interface adaptation.
+// CPL-0 faults are handed to the Stage 1 deterministic surgeon in
+// hv/surgeon_vmx.c (surgeon_vmx_handle_fault): it patches the faulting
+// instruction in guest memory and this file resumes at the same RIP, or
+// re-injects when the surgeon passes the fault back to Linux.
 // ============================================================================
 #include "types.h"
 #include "vmx.h"
@@ -27,7 +28,6 @@ static uint8_t g_exit_stack[16384]  __attribute__((aligned(16)));
 static uint64_t g_pf_reinjected = 0;
 static uint64_t g_cpuid_exits   = 0;
 static uint64_t g_msr_exits     = 0;
-static uint64_t g_heal_count    = 0;   // surgeon hook fills this in later
 
 // ---------------------------------------------------------------------------
 // Small CPU helpers (MSR/CPUID come from types.h, defined in svm_asm.asm)
@@ -279,13 +279,20 @@ static void reinject_exception(uint32_t vector, uint32_t type, bool has_err, uin
     vmwrite(VMCS_CTRL_ENTRY_INSTR_LEN, 0);
 }
 
-// CPL-0 fault hook: the surgeon's seat. Until surgeon.c is adapted to the
-// VMX register model this only reports and asks for re-injection, i.e. the
-// guest panics exactly as it would without Ring -1 — visible, not silent.
-static int vmx_fault_hook(uint32_t vector, uint64_t err, uint64_t cr2) {
-    kprintf("[VMX] CPL0 fault vec=%u err=0x%lx cr2=0x%lx — surgeon not wired yet, passing to Linux\n",
-            vector, err, cr2);
-    return 0;   // 0 = pass to Linux (re-inject), 1 = patched, 2 = halt
+// Gather everything the surgeon needs from the VMCS + exit frame.
+// (surgeon_vmx.c never touches VMREAD itself.)
+static void fill_fault_info(VmxFrame *f, VmxFaultInfo *info, uint32_t vector,
+                            uint64_t err, uint64_t cr2) {
+    hv_memset(info, 0, sizeof(*info));
+    info->vector = vector;
+    info->error_code = err;
+    info->cr2 = cr2;
+    info->rip_gva = vmread(VMCS_GUEST_RIP);
+    info->guest_cr3 = vmread(VMCS_GUEST_CR3);
+    info->rsp = vmread(VMCS_GUEST_RSP);
+    info->rax = f->rax;
+    info->rflags = vmread(VMCS_GUEST_RFLAGS);
+    info->cpl = guest_cpl();
 }
 
 int vmx_handle_exit(VmxFrame *f) {
@@ -314,13 +321,17 @@ int vmx_handle_exit(VmxFrame *f) {
                 reinject_exception(14, INTR_TYPE_HW_EXCEPTION, true, err);
                 return 0;
             }
-            int r = vmx_fault_hook(14, err, cr2);
-            if (r == 2) return 1;
-            if (r == 0) {
+            VmxFaultInfo info;
+            fill_fault_info(f, &info, 14, err, cr2);
+            int r = surgeon_vmx_handle_fault(&info, &f->g);
+            if (r == VMX_SURGEON_HALT) return 1;
+            if (r == VMX_SURGEON_PASS) {
                 g_pf_reinjected++;
                 write_cr2(cr2);
                 reinject_exception(14, INTR_TYPE_HW_EXCEPTION, true, err);
             }
+            // VMX_SURGEON_PATCHED: resume at the same RIP, the guest
+            // re-executes the patched instruction bytes.
             return 0;
         }
         if (vector == 6 || vector == 0) {   // #UD / #DE
@@ -328,9 +339,11 @@ int vmx_handle_exit(VmxFrame *f) {
                 reinject_exception(vector, INTR_TYPE_HW_EXCEPTION, false, 0);
                 return 0;
             }
-            int r = vmx_fault_hook(vector, 0, 0);
-            if (r == 2) return 1;
-            if (r == 0) reinject_exception(vector, INTR_TYPE_HW_EXCEPTION, false, 0);
+            VmxFaultInfo info;
+            fill_fault_info(f, &info, vector, 0, 0);
+            int r = surgeon_vmx_handle_fault(&info, &f->g);
+            if (r == VMX_SURGEON_HALT) return 1;
+            if (r == VMX_SURGEON_PASS) reinject_exception(vector, INTR_TYPE_HW_EXCEPTION, false, 0);
             return 0;
         }
         if (vector == 8) {   // #DF: nothing sane to hand back to
@@ -397,18 +410,29 @@ int vmx_handle_exit(VmxFrame *f) {
     }
 
     case EXIT_REASON_VMCALL: {
+        // NOTE for the guest side: the original crash module issues the
+        // AMD VMMCALL instruction, which does not raise this VM-exit on
+        // Intel. The VMX verification guest must use VMCALL instead
+        // (see PORTING.md, "guest-side trap").
         uint64_t cmd = f->rax;
         if (cmd == 0x53555247ULL) {          // "SURG": status
             f->rax = 0x4F4B5F52494E4731ULL;  // "1GNIR_OK" (same as SVM build)
-            f->g.rbx = g_heal_count;
-            f->g.rcx = 1;                    // l1_cores: BSP only in this port for now
+            f->g.rbx = surgeon_vmx_get_heal_count();
+            f->g.rcx = 1;                    // l1_cores: BSP only in this port
             f->g.rdx = 0;                    // llm_ready: Stage 1 has no LLM
-            kprintf("[VMCALL] Status: heals=%lu l1_cores=1 llm_ready=0 pf_pass=%lu\n",
-                    g_heal_count, g_pf_reinjected);
-        } else if (cmd == 0x53555248ULL) {   // "SURH": HUD redraw (surgeon step)
+            kprintf("[VMCALL] Status: heals=%u l1_cores=1 llm_ready=0 pf_pass=%lu\n",
+                    surgeon_vmx_get_heal_count(), g_pf_reinjected);
+        } else if (cmd == 0x53555248ULL) {   // "SURH": HUD redraw
+            surgeon_vmx_redraw_hud();
             f->rax = 0;
-        } else if (cmd == 0x53555249ULL) {   // "SURI": context hint (surgeon step)
-            f->rax = 1;
+        } else if (cmd == 0x53555249ULL) {   // "SURI": context hint at RBX (GVA)
+            VmxContextHint hint;
+            if (guest_read_gva(vmread(VMCS_GUEST_CR3), f->g.rbx, &hint, sizeof(hint))) {
+                surgeon_vmx_set_hint(&hint);
+                f->rax = 0;
+            } else {
+                f->rax = 1;
+            }
         }
         advance_rip();
         return 0;
@@ -492,5 +516,5 @@ void vmx_run_guest(uint64_t entry_rip, uint64_t boot_params_pa,
         return;
     }
     kprintf("[VMX] Hypervisor halted cleanly (heals=%lu pf_pass=%lu cpuid=%lu msr=%lu).\n",
-            g_heal_count, g_pf_reinjected, g_cpuid_exits, g_msr_exits);
+            (uint64_t)surgeon_vmx_get_heal_count(), g_pf_reinjected, g_cpuid_exits, g_msr_exits);
 }

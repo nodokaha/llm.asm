@@ -9,13 +9,16 @@
 #   make            (original)    ->  build/surgeon.elf via `iso` etc.
 #
 # Object choices for Stage 1 VMX:
-#   IN  vmx_asm.o vmx.o ept.o main_vmx.o   (the port; main_vmx.o provides
-#                                          hv_main, so main.o is OUT)
+#   IN  vmx_asm.o vmx.o ept.o main_vmx.o surgeon_vmx.o
+#                                          (the port; main_vmx.o provides
+#                                          hv_main, so main.o is OUT.
+#                                          surgeon_vmx.o is the Stage 1
+#                                          deterministic surgeon: shipped
+#                                          surgeon.c is the Stage 3 LLM
+#                                          pipeline and stays OUT)
 #   OUT npt.o smp.o ap_trampoline.o llm_engine.o surgeon.o
 #                                          (EPT replaces NPT; Stage 1 is
-#                                           BSP-only and has no LLM, and
-#                                           surgeon.c still speaks VMCB —
-#                                           its VMX wiring is the next step)
+#                                           BSP-only and has no LLM)
 #   KEPT svm_asm.o — ONLY for its generic helpers (read_msr / write_msr /
 #   cpuid_raw / read_tsc / flush_host_tlb), which vmx.c and ept.c use.
 #   svm_vmrun() inside it is dead code in this build: linked, never called.
@@ -53,6 +56,7 @@ HV_OBJS_VMX := \
 	$(HV_BLD)/x86_decode.o \
 	$(HV_BLD)/linux_boot.o \
 	$(HV_BLD)/vmx.o \
+	$(HV_BLD)/surgeon_vmx.o \
 	$(HV_BLD)/main_vmx.o
 
 .PHONY: all hv-vmx clean-vmx

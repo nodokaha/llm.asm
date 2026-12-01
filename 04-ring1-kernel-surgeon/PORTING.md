@@ -35,8 +35,20 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
 - `hv/linux_boot.c`（bzImage 直接ブート、boot_params 構築）
 - `hv/fb.c` / `hv/serial.c`（HUD・シリアル）
 - `hv/x86_decode.c`（命令長デコーダ）
-- `hv/surgeon.c` の Stage 1 決定的パス（surgeon_decide_patch）
-- `guest/crash_mod/`（/proc/surgeon_crash）
+- `guest/crash_mod/`（/proc/surgeon_crash。ただし下記のゲスト側の罠あり）
+
+流用できなかったもの（2026-12-01、手順5で判明・訂正）：
+- `hv/surgeon.c` は ARCHITECTURE.md が言う `surgeon_decide_patch` を
+  含まない。実物は Stage 3 の LLM パイプラインで、VMCB 前提＋
+  llm_engine＋SMP＋XSAVE に直結し、モデル無しでは全件 HALT_FOR_DUMP に
+  なる。そのため Stage 1 の決定的サージェンは `hv/surgeon_vmx.c` として
+  新規実装した（判断表は同ファイル冒頭と手順5の記録を参照）。
+
+ゲスト側の罠（手順6の前に要対応）：
+- crash_mod は AMD の **VMMCALL** 命令でハイパーコールを撃つ。Intel では
+  VMCALL でないと VM-exit reason 18 にならないため、検証用ゲストでは
+  モジュール側を VMCALL 版に差し替える必要がある（CPUID の
+  "Ring1Surgeon" 告知確認はそのまま使える）。
 - メモリマップ設計（0x200000..0x3FFFFF を E820 RESERVED＋第2レベルで隠す）
 
 ## 新規に書くファイル
@@ -66,8 +78,8 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
   実 CR2 へ書いてから再注入する（KVM と同じやり方）。
 - EFER 書き込み時は LMA を立て直す（SVM で SVME を保持したのと同じ理由）。
 - CPL は SS のアクセス権 DPL から読む。
-- CPL0 フォルトのフック（vmx_fault_hook）はまだ再注入のみ。surgeon.c の
-  接続は EPT の次（手順5）で、インターフェース調整とセットで行う。
+- CPL0 フォルトは手順5で surgeon_vmx.c へ接続済み。vmx.c 側が VMCS から
+  VmxFaultInfo を組み立てて渡し、surgeon 側は VMREAD を触らない。
 
 ## laptop 制約
 
@@ -94,6 +106,19 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
 2. [済] vmx_asm.asm＋vmx.c（VMXON→VMCS→VMLAUNCH と VM-exit ループ）
 3. [済] ept.c（NPT の置き換え。隠し領域の実地確認は起動時に）
 4. [済] main_vmx.c＋Makefile.vmx＋初回ビルド確認（surgeon-vmx.elf 生成）
-5. 例外横取り＋Stage 1 パッチ（surgeon.c の VMX 接続。
-   vmx_fault_hook → surgeon_handle_fault 相当。#PF/#UD → NOP → 生存）
-6. QEMU ネスト VMX で Stage 1 検証（元の検証手順に対応）
+5. [済] 例外横取り＋Stage 1 パッチ（`hv/surgeon_vmx.c` 新規実装し
+   vmx.c から接続。VMCALL の SURG／SURH／SURI も実接続に切替）
+   決定的判断表（LLM なし）：
+   - #PF → 命令長ぶんの NOP スレッド
+   - #UD → ud2（0F 0B）のときだけ NOP スレッド、それ以外は Linux へ
+   - #DE → DIV/IDIV（F6/F7 の /6・/7）のときだけ `31 C0`（xor eax,eax）
+     ＋残り NOP。素の NOP では商レジスタに分子が残り、crash_mod の
+     契約（quotient=0）と合わないため
+   - extable ヒント付き → Linux の fixup へ委譲。futex プローブ
+     （ヒント無し・CR2=0・F0/3E 0F B1）は元の surgeon.c と同じく素通し
+   - パッチは書き込み後に読み戻して照合し、不一致ならゲストを止める
+   - ビルド確認済み（2026-12-01）：`make -f Makefile.vmx hv-vmx` 完走、
+     surgeon-vmx.elf 41KiB（surgeon 接続前は 37KiB）、警告は上流
+     svm_asm.o 由来の1件のみ。実行（QEMU）はまだしていない
+6. QEMU ネスト VMX で Stage 1 検証（元の検証手順に対応。
+   その前に crash_mod の VMMCALL→VMCALL 差し替えが必要）

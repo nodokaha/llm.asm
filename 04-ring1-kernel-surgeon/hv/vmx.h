@@ -369,3 +369,50 @@ bool guest_write_gva(uint64_t guest_cr3, uint64_t gva, const void *src, size_t l
 
 // x86-64 instruction length decoder (shared with the original tree).
 int x86_decode_len(const uint8_t *code, int max_len);
+
+// ---------------------------------------------------------------------------
+// Stage 1 deterministic surgeon (hv/surgeon_vmx.c)
+//
+// Everything the surgeon needs about a fault, gathered by vmx.c from the
+// VMCS and the VM-exit frame (the surgeon itself never touches VMREAD).
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t vector;        // 14 (#PF), 6 (#UD) or 0 (#DE)
+    uint64_t error_code;
+    uint64_t cr2;           // #PF fault address (exit qualification)
+    uint64_t rip_gva;
+    uint64_t guest_cr3;
+    uint64_t rsp;
+    uint64_t rax;
+    uint64_t rflags;
+    uint32_t cpl;
+} VmxFaultInfo;
+
+// Return values of surgeon_vmx_handle_fault().
+#define VMX_SURGEON_PASS    0   // re-inject the exception into the guest
+#define VMX_SURGEON_PATCHED 1   // patch applied+verified: resume at same RIP
+#define VMX_SURGEON_HALT    2   // unsafe state: halt the guest
+
+// Context hint from the guest crash module, layout-identical to
+// R1ContextHint in svm.h (packed, 368 bytes, magic "R1HT"). A separate
+// typedef because svm.h and vmx.h must never be included together
+// (both define GuestRegs).
+typedef struct __attribute__((packed)) {
+    uint32_t magic;        // 0x52314854 ("R1HT")
+    uint32_t lock_held;
+    uint32_t irq_ctx;
+    uint32_t side_effect;
+    uint32_t extable;
+    uint32_t bug_warn;
+    uint32_t stack_ok;
+    uint32_t obs_complete;
+    char     sym[48];
+    char     contract[192];
+    char     log_tail[96];
+} VmxContextHint;
+
+int      surgeon_vmx_handle_fault(const VmxFaultInfo *info, GuestRegs *regs);
+uint32_t surgeon_vmx_get_heal_count(void);
+void     surgeon_vmx_set_hint(const VmxContextHint *hint);
+void     surgeon_vmx_redraw_hud(void);
