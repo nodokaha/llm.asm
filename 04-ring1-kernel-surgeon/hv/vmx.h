@@ -336,9 +336,26 @@ typedef struct {
     uint64_t r15;
 } GuestRegs;
 
+// Register frame exchanged with the VM-exit assembly stub. The memory layout
+// is fixed by hv/vmx_asm.asm: GuestRegs (rbx..r15) first, then rax, which
+// SVM kept inside the VMCB but VMX leaves to the host stub.
+typedef struct {
+    GuestRegs g;
+    uint64_t  rax;
+} VmxFrame;
+
 // Implemented in vmx.c / vmx_asm.asm
 bool vmx_available(void);
-bool vmx_init_and_launch(void);   // VMXON, VMCS setup, VMLAUNCH (never returns on success path loop)
+// VMXON, VMCS setup and the VM-exit loop for one Linux guest (scalar form of
+// LinuxGuestInit plus the EPTP from ept_init). Returns only when the guest
+// is halted (fatal exit, EPT isolation violation, HALT_FOR_DUMP later on).
+void vmx_run_guest(uint64_t entry_rip, uint64_t boot_params_pa,
+                   uint64_t guest_cr3, uint64_t guest_gdtr_base,
+                   uint32_t guest_gdtr_limit, uint64_t guest_rsp,
+                   uint64_t eptp);
+// Assembly entry points (hv/vmx_asm.asm).
+int  vmx_run(VmxFrame *initial_frame);  // 0 = guest halted by handler, -1 = VMLAUNCH failed
+extern void vmx_exit_entry(void);       // VMCS HOST_RIP target
 
 // EPT & guest memory helpers (ept.c) -- signatures mirror npt.c helpers.
 uint64_t ept_init(uint64_t fb_addr, uint64_t fb_size);

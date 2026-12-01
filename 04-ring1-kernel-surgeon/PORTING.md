@@ -43,11 +43,23 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
 
 1. `hv/vmx.h` — VMCS フィールド定義、VMX MSR、EPT エントリ型（済）
 2. `hv/vmx.c` — VMX 有効化、VMCS 初期化（guest/host state、制御フィールド）、
-   VM-exit ディスパッチ（CPUID/MSR/例外/VMCALL）
-3. `hv/vmx_asm.asm` — VMXON 用ラッパ、VMLAUNCH/VMRESUME スタブ、
-   VM-exit エントリ（GPR 退避→C ハンドラ→復帰）
+   VM-exit ディスパッチ（CPUID/MSR/例外/VMCALL）（済）
+3. `hv/vmx_asm.asm` — VMLAUNCH/VMRESUME スタブ、VM-exit エントリ
+   （GPR 退避→C ハンドラ→復帰）（済）
 4. `hv/ept.c` — EPT 構築（0..4GiB 1:1、HV 領域は不許可、FB/MMIO は UC）
 5. `hv/main.c` の差し替え — SVM 有効化部を VMX 有効化に置換した移植版
+
+実装メモ（vmx.c / vmx_asm.asm）：
+- GPR は VMCS に無いので、VM-exit スタブが出口スタック上に VmxFrame
+  （GuestRegs＋rax）を組む。rax は SVM では VMCB 内だったものの受け皿。
+- MSR ビットマップは 4KiB 1枚（read-low/read-high/write-low/write-high）。
+  EFER は high 域 index 0x80。
+- #PF の CR2 は VMCS にフィールドが無い。出口 qualification の値を
+  実 CR2 へ書いてから再注入する（KVM と同じやり方）。
+- EFER 書き込み時は LMA を立て直す（SVM で SVME を保持したのと同じ理由）。
+- CPL は SS のアクセス権 DPL から読む。
+- CPL0 フォルトのフック（vmx_fault_hook）はまだ再注入のみ。surgeon.c の
+  接続は EPT の次（手順5）で、インターフェース調整とセットで行う。
 
 ## laptop 制約
 
@@ -61,7 +73,8 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
 ## 手順
 
 1. [済] 設計メモ＋vmx.h
-2. vmx_asm.asm＋vmx.c（VMXON→VMCS→VMLAUNCH で Linux が起動するまで）
+2. [済] vmx_asm.asm＋vmx.c（VMXON→VMCS→VMLAUNCH と VM-exit ループ。
+   ビルド確認は ept.c が揃ってから）
 3. ept.c（NPT の置き換え、隠し領域の確認）
 4. VM-exit ディスパッチ（CPUID/MSR の透過処理）
 5. 例外横取り＋Stage 1 パッチ（#PF/#UD → NOP → 生存）
