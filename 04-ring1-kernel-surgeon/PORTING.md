@@ -1,0 +1,68 @@
+# Ring -1 Kernel Surgeon — Intel VMX 移植メモ（Stage 1）
+
+目的： `alesha-pro/llm.asm` の `04-ring1-kernel-surgeon`（AMD SVM 専用）を、
+Intel VMX で動くように移植する。対象機は laptop（Intel Core i5-8350U、
+VT-x＋EPT、4コア8スレッド、RAM 8GB）。
+
+Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
+- LLM なし。決定的な命令長デコード＋NOP スレッドで Ring 0 の致命的例外
+  （#PF NULL deref、#UD ud2）を横取りし、Linux を再起動なしで生存させる。
+- 検証は QEMU/KVM のネスト VMX（`-cpu host`）の中で行う。ホスト OS は触らない。
+
+元のツリー（~/workspace/llm-asm/）は読み取り専用。移植コードはこのフォルダに
+新規ファイルとして書き、流用ファイルはビルド時に元ツリーを参照する。
+
+## SVM → VMX 対応表
+
+| 元（SVM） | 移植先（VMX） | 備考 |
+|---|---|---|
+| VMCB（メモリ上の構造体） | VMCS（VMREAD/VMWRITE 命令でアクセス） | `hv/vmx.h` にフィールドエンコーディングを定義 |
+| `svm_asm.asm`：CLGI→VMSAVE→VMLOAD→VMRUN ループ | VMXON→VMCS 設定→VMLAUNCH/VMRESUME、VM-exit 用 asm スタブ | GPR は VMCS に無いので自前で退避（元の GuestRegs と同じ形） |
+| EFER.SVME 有効化、VM_HSAVE_PA | IA32_FEATURE_CONTROL 確認、CR0/CR4 固定ビット調整、VMXON 領域 | CPUID.1:ECX[5]（VMX）で判定 |
+| NPT（`npt.c`、P\|W\|U=0x07） | EPT（R=1,W=2,X=4、MT はビット3-5） | 「隠し」は R/W/X 全落とし。MMIO 域は UC 指定に注意 |
+| intercept ビット（例外） | VMCS exception bitmap | #UD(6), #DF(8), #PF(14) を立てる |
+| MSRPM（EFER のみ intercept） | VMCS MSR bitmap（read/write 各 4KB） | IA32_EFER (0xC0000080) のビットだけ立てる |
+| exitcode（0x4E=#PF 等） | VM-exit reason（0=例外/NMI）＋ interruption info | ベクタ・エラーコードは VM-exit interruption information、CR2 は exit qualification |
+| eventinj（例外再注入） | VM-entry interruption information | CPL!=0 の #PF/#UD はそのまま再注入（元の fast-path と同じ判断） |
+| CPUID で SVM ビットを隠す | CPUID.1:ECX[5]（VMX）を落とす | leaf 0x40000000 の "Ring1Surgeon" 告知はそのまま流用可 |
+| VMMCALL (0x81) | VMCALL（exit reason 18） | "SURG" 診断ハイパーコールはそのまま |
+| guest_asid / TLB 制御 | VPID=1、INVEPT/INVVPID | Stage 1 では VPID なしでも可。まず単純に |
+| g_pat | VMCS の guest IA32_PAT | 値は元の 0x0007040600070406 をそのまま |
+
+## そのまま流用するファイル（元ツリー）
+
+- `hv/boot.asm`（Multiboot2→ロングモード。ホスト側ページテーブルは流用可）
+- `hv/linux_boot.c`（bzImage 直接ブート、boot_params 構築）
+- `hv/fb.c` / `hv/serial.c`（HUD・シリアル）
+- `hv/x86_decode.c`（命令長デコーダ）
+- `hv/surgeon.c` の Stage 1 決定的パス（surgeon_decide_patch）
+- `guest/crash_mod/`（/proc/surgeon_crash）
+- メモリマップ設計（0x200000..0x3FFFFF を E820 RESERVED＋第2レベルで隠す）
+
+## 新規に書くファイル
+
+1. `hv/vmx.h` — VMCS フィールド定義、VMX MSR、EPT エントリ型（済）
+2. `hv/vmx.c` — VMX 有効化、VMCS 初期化（guest/host state、制御フィールド）、
+   VM-exit ディスパッチ（CPUID/MSR/例外/VMCALL）
+3. `hv/vmx_asm.asm` — VMXON 用ラッパ、VMLAUNCH/VMRESUME スタブ、
+   VM-exit エントリ（GPR 退避→C ハンドラ→復帰）
+4. `hv/ept.c` — EPT 構築（0..4GiB 1:1、HV 領域は不許可、FB/MMIO は UC）
+5. `hv/main.c` の差し替え — SVM 有効化部を VMX 有効化に置換した移植版
+
+## laptop 制約
+
+- RAM 8GB：Stage 1 の 2GiB ゲスト構成は収まる。Stage 2/3（LLM、6-8GiB
+  ゲスト＋2GiB モデル）は対象外。
+- コア数：Stage 1 は BSP のみで足りる（SMP ワーカープールは Stage 2 の話）。
+- QEMU は `-cpu host` で VT-x/EPT をそのまま渡す。kvm_intel の nested は
+  近年のカーネルでは既定で有効なことが多い（要確認： 
+  /sys/module/kvm_intel/parameters/nested）。
+
+## 手順
+
+1. [済] 設計メモ＋vmx.h
+2. vmx_asm.asm＋vmx.c（VMXON→VMCS→VMLAUNCH で Linux が起動するまで）
+3. ept.c（NPT の置き換え、隠し領域の確認）
+4. VM-exit ディスパッチ（CPUID/MSR の透過処理）
+5. 例外横取り＋Stage 1 パッチ（#PF/#UD → NOP → 生存）
+6. QEMU ネスト VMX で Stage 1 検証（元の検証手順に対応）
