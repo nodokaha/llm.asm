@@ -46,7 +46,9 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
    VM-exit ディスパッチ（CPUID/MSR/例外/VMCALL）（済）
 3. `hv/vmx_asm.asm` — VMLAUNCH/VMRESUME スタブ、VM-exit エントリ
    （GPR 退避→C ハンドラ→復帰）（済）
-4. `hv/ept.c` — EPT 構築（0..4GiB 1:1、HV 領域は不許可、FB/MMIO は UC）
+4. `hv/ept.c` — EPT 構築（0..4GiB 1:1、HV 領域は不許可、FB/MMIO は UC）（済。
+   中間エントリにも R/W/X が要る、葉にメモリ種別を持つ、戻り値は EPTP、
+   という NPT との差分を反映。ゲスト側ページテーブル読みは npt.c と同一）
 5. `hv/main.c` の差し替え — SVM 有効化部を VMX 有効化に置換した移植版
 
 実装メモ（vmx.c / vmx_asm.asm）：
@@ -75,7 +77,7 @@ Stage 1 の範囲（元の ARCHITECTURE.md の Stage 1 定義どおり）：
 1. [済] 設計メモ＋vmx.h
 2. [済] vmx_asm.asm＋vmx.c（VMXON→VMCS→VMLAUNCH と VM-exit ループ。
    ビルド確認は ept.c が揃ってから）
-3. ept.c（NPT の置き換え、隠し領域の確認）
+3. [済] ept.c（NPT の置き換え。隠し領域の実地確認はビルド・起動時に）
 4. VM-exit ディスパッチ（CPUID/MSR の透過処理）
 5. 例外横取り＋Stage 1 パッチ（#PF/#UD → NOP → 生存）
 6. QEMU ネスト VMX で Stage 1 検証（元の検証手順に対応）

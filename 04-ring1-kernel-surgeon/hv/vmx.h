@@ -357,8 +357,11 @@ void vmx_run_guest(uint64_t entry_rip, uint64_t boot_params_pa,
 int  vmx_run(VmxFrame *initial_frame);  // 0 = guest halted by handler, -1 = VMLAUNCH failed
 extern void vmx_exit_entry(void);       // VMCS HOST_RIP target
 
-// EPT & guest memory helpers (ept.c) -- signatures mirror npt.c helpers.
+// EPT & guest memory helpers (ept.c) -- signatures mirror npt.c helpers,
+// except that ept_init returns the EPTP value (table address + WB +
+// walk length), ready for VMCS_CTRL_EPTP.
 uint64_t ept_init(uint64_t fb_addr, uint64_t fb_size);
+void ept_invalidate(uint64_t eptp);
 void host_ensure_mapped(uint64_t phys_addr, uint64_t size);
 bool guest_gva_to_gpa(uint64_t guest_cr3, uint64_t gva, uint64_t *gpa_out);
 bool guest_read_gva(uint64_t guest_cr3, uint64_t gva, void *dst, size_t len);
