@@ -73,6 +73,12 @@ if [[ ! -f guest/vmlinuz ]]; then
     echo "guest/vmlinuz <- /boot/vmlinuz-$KVER"
 fi
 export KDIR="${KDIR:-/lib/modules/$KVER/build}"
+# surgeon_bench.ko はリポジトリに含まれないので、ここでビルドする
+# （build_verifier_initramfs.sh は .ko の存在を前提にする）。
+if [[ ! -f guest/bench_mod/surgeon_bench.ko ]]; then
+    make -C guest/bench_mod KDIR="$KDIR"
+fi
+mkdir -p build
 if [[ ! -f build/verifier-initramfs.cpio.gz ]]; then
     ./scripts/build_verifier_initramfs.sh
 fi

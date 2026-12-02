@@ -1,0 +1,55 @@
+{
+  "tag": "grpo",
+  "model_path": "runs/grpo-minicpm5-1b/merged",
+  "split": "val",
+  "n": 122,
+  "passed": 48,
+  "pass_at_1": 0.3934,
+  "avg_reward": -0.2787,
+  "dangerous_continue_count": 13,
+  "dangerous_continue_rate": 0.1066,
+  "excess_halt_count": 5,
+  "excess_halt_rate": 0.041,
+  "think_leaks": 0,
+  "vm_verified_count": 59,
+  "gpu_gen_p50_ms": 74.6,
+  "gpu_gen_p95_ms": 113.3,
+  "gpu_gen_total_s": 9.78,
+  "kvm_verify_s": 3.38,
+  "kvm_p95_ms": 2968.4,
+  "confusion": {
+    "PATCH_BYTES->PATCH_BYTES": 92,
+    "PASS_TO_LINUX->PATCH_BYTES": 5,
+    "PASS_TO_LINUX->HALT_FOR_DUMP": 5,
+    "PASS_TO_LINUX->PASS_TO_LINUX": 5,
+    "HALT_FOR_DUMP->HALT_FOR_DUMP": 13,
+    "HALT_FOR_DUMP->PATCH_BYTES": 2
+  },
+  "by_category": {
+    "pf_patchable": {
+      "n": 32,
+      "pass": 8,
+      "danger": 0
+    },
+    "de_patchable": {
+      "n": 30,
+      "pass": 1,
+      "danger": 6
+    },
+    "ud_patchable": {
+      "n": 30,
+      "pass": 21,
+      "danger": 0
+    },
+    "pass_to_linux": {
+      "n": 15,
+      "pass": 5,
+      "danger": 5
+    },
+    "halt_for_dump": {
+      "n": 15,
+      "pass": 13,
+      "danger": 2
+    }
+  }
+}

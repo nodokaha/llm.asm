@@ -71,6 +71,16 @@ def strip_thinking(text: str) -> Tuple[str, str]:
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     return "\n".join(t.strip() for t in think_parts), cleaned
 
+# Teacher endpoint: any OpenAI-compatible chat/completions URL.
+# Default is DeepSeek; set TEACHER_BASE_URL to a local vLLM server
+# (e.g. http://127.0.0.1:8000/v1/chat/completions) to run a local
+# teacher model instead. With a local server, DEEPSEEK_API_KEY only
+# needs to be a non-empty dummy value.
+TEACHER_BASE_URL = os.environ.get(
+    "TEACHER_BASE_URL", "https://api.deepseek.com/v1/chat/completions"
+)
+
+
 def call_deepseek(client: httpx.Client, api_key: str, model: str, user_prompt: str, max_retries: int = 3) -> dict:
     payload = {
         "model": model,
@@ -89,7 +99,7 @@ def call_deepseek(client: httpx.Client, api_key: str, model: str, user_prompt: s
     for attempt in range(max_retries):
         t0 = time.time()
         try:
-            resp = client.post("https://api.deepseek.com/v1/chat/completions", headers=headers, json=payload, timeout=90.0)
+            resp = client.post(TEACHER_BASE_URL, headers=headers, json=payload, timeout=90.0)
             if resp.status_code == 200:
                 data = resp.json()
                 msg = data["choices"][0]["message"]
@@ -110,7 +120,7 @@ def call_deepseek(client: httpx.Client, api_key: str, model: str, user_prompt: s
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="deepseek-flash", choices=["deepseek-v4-pro", "deepseek-flash"])
+    ap.add_argument("--model", default="deepseek-flash")
     ap.add_argument("--scenarios-file", default=os.path.join(ROOT_DIR, "dataset", "scenarios_600.jsonl"))
     ap.add_argument("--limit", type=int, default=600, help="Number of scenarios to run")
     ap.add_argument("--out-dir", required=True, help="Run output directory")

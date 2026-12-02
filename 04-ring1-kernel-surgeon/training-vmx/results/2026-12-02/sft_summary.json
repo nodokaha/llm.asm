@@ -1,0 +1,7 @@
+{
+  "train_loss": 1.0599036449403094,
+  "global_step": 57,
+  "elapsed_s": 187.3,
+  "lora_dir": "runs/sft-minicpm5-1b/final_lora",
+  "merged_dir": "runs/sft-minicpm5-1b/merged"
+}

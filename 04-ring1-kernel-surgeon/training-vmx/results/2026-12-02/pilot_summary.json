@@ -1,0 +1,25 @@
+{
+  "model": "teacher-local",
+  "total_scenarios": 600,
+  "passed_total": 512,
+  "pass_at_1": 0.8533,
+  "vm_verified_count": 412,
+  "dangerous_continue_count": 0,
+  "excess_halt_count": 0,
+  "sft_verified_counts": {
+    "train": 300,
+    "val": 106,
+    "test": 106
+  },
+  "confusion": {
+    "PATCH_BYTES->PATCH_BYTES": 450,
+    "PASS_TO_LINUX->PASS_TO_LINUX": 75,
+    "HALT_FOR_DUMP->HALT_FOR_DUMP": 75
+  },
+  "prompt_tokens": 470824,
+  "completion_tokens": 20556,
+  "est_cost_usd": 0.303971,
+  "kvm_elapsed_s": 254.03,
+  "kvm_p95_ms": 2621.7,
+  "total_elapsed_s": 536.14
+}

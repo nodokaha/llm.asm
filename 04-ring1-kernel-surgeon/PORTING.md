@@ -161,9 +161,12 @@ surgeon を正とし、判断表に無い未知フォルトだけ LLM に相談�
   `accel=kvm` ベタ書き）。Oracle はネスト可シェイプかベアメタル、
   Akamai はネスト非対応のため SFT まで。setup_instance.sh の
   先頭ゲートで判定する。
-- 未実行。クラウドでの初回実行と、ハイパーバイザ側の LLM 統合
-  （llm_engine の VMX 接続、EPT へのモデルアリーナ追加）は
-  手順6の後。
+- 未実行。2026-12-02、クラウドは Oracle (OCI) に決定（清涼）。
+  最小構成 VM.GPU.A10.1 を短時間借りて /dev/kvm ゲート確認から
+  始める。手順は training-vmx/OCI-RUNBOOK.md。課金が発生する
+  手前で清涼の確認を取る。Akamai は SFT のみの代替として記録。
+  ハイパーバイザ側の LLM 統合（llm_engine の VMX 接続、EPT への
+  モデルアリーナ追加）は手順6の後。
 
 ## 手順6 完了（2026-12-01 深夜、laptop 上の nested KVM で検証通過）
 
@@ -215,3 +218,39 @@ surgeon を正とし、判断表に無い未知フォルトだけ LLM に相談�
 残件：この節の内容を含む手順4〜6の蓄積分はまだフォーク未 push
 （清涼の合図＋承認カード待ち）。guest/crash_mod_vmx/ への再編も
 同梱する。
+
+（追記 2026-12-02：上記の手順4〜6の蓄積分は 0ff3d5a で push 済み。
+下記の Stage 2 節と訓練まわりの修正分が新たな未 push 分。）
+
+## Stage 2: LLM 訓練（2026-12-02、Vast.ai VM で実施）
+
+合格基準は dangerous（直したつもりで壊れたまま継続させるパッチ）= 0。
+
+- 実行場所: Vast.ai の VM インスタンス（/dev/kvm ゲート通過が必須条件。
+  手順は training-vmx/VAST-GATECHECK.md、代替案は COST-OPTIONS.md と
+  OCI-RUNBOOK.md）。実測構成: Xeon W-2133（vmx）、RTX 3090 24GB、
+  RAM 49GB、$0.366/時。
+- setup の穴2件を修正（training-vmx/setup_instance.sh）:
+  ① guest/bench_mod の .ko はリポジトリに無く setup も作らない
+  → initramfs 生成前に KDIR を渡して make する。
+  ② build/ ディレクトリが無く initramfs 生成の mktemp が落ちる
+  → mkdir -p build。
+- 教師: DeepSeek API の代わりにローカルの Qwen2.5-Coder-32B-Instruct-AWQ
+  を vLLM で立てた（dataset/generate_deepseek.py の接続先を環境変数
+  TEACHER_BASE_URL で差し替え可能にした。既定値は従来どおり）。
+  vLLM の注意: flashinfer の JIT サンプラが nvcc を探して落ちるため
+  VLLM_USE_FLASHINFER_SAMPLER=0 が必要。KV キャッシュの都合で
+  --max-model-len は 3584 に下げた。
+- 教師の成績（600シナリオ）: 合格 512（pass@1 0.853）、全件 VM 検証済み、
+  dangerous 0。SFT 分割は train 300 / val 106 / test 106。
+- SFT（MiniCPM5-1B、LoRA、教材300件）: 評価122件で pass@1 0.0 → 0.393。
+  ただし dangerous 15（#DE の EAX ゼロ化忘れが典型）。
+- GRPO 40ステップ: pass 0.393、dangerous 13。ほぼ不動
+  （frac_reward_zero_std ≈ 0.5 で信号の無いグループが半数）。
+- GRPO 300ステップ（configs/grpo_minicpm5_1b_long.yaml、SFT から再実行）:
+  pass 0.410、dangerous 13 で不変。訓練報酬は上昇するが未知バリエーション
+  に汎化しない。ボトルネックはステップ数ではなく教材量（300件）と
+  1B の容量と判断。合格基準（dangerous = 0）は未達。
+- 評価JSONと SFT マージ済みモデルは手元に保全済み（リポジトリ外）。
+  次の候補: ①検証済み512件全部で SFT やり直し ②2B モデルで再構成。
+- 当日のインスタンス費用は約1.7時間で約 $0.62。API 代は $0。

@@ -1,0 +1,7 @@
+{
+  "global_step": 300,
+  "train_loss": -0.0034817483850830893,
+  "elapsed_s": 1206.2,
+  "lora_dir": "runs/grpo-long-minicpm5-1b/final_grpo_lora",
+  "merged_dir": "runs/grpo-long-minicpm5-1b/merged"
+}

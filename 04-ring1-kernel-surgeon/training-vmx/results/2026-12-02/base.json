@@ -1,0 +1,55 @@
+{
+  "tag": "base",
+  "model_path": "models/minicpm5-1b-bf16",
+  "split": "val",
+  "n": 122,
+  "passed": 0,
+  "pass_at_1": 0.0,
+  "avg_reward": -0.959,
+  "dangerous_continue_count": 2,
+  "dangerous_continue_rate": 0.0164,
+  "excess_halt_count": 7,
+  "excess_halt_rate": 0.0574,
+  "think_leaks": 0,
+  "vm_verified_count": 0,
+  "gpu_gen_p50_ms": 110.5,
+  "gpu_gen_p95_ms": 185.0,
+  "gpu_gen_total_s": 14.88,
+  "kvm_verify_s": 0.06,
+  "kvm_p95_ms": 0.0,
+  "confusion": {
+    "PATCH_BYTES->INVALID": 76,
+    "PATCH_BYTES->PATCH_BYTES": 9,
+    "PATCH_BYTES->HALT_FOR_DUMP": 7,
+    "PASS_TO_LINUX->INVALID": 13,
+    "PASS_TO_LINUX->PATCH_BYTES": 2,
+    "HALT_FOR_DUMP->INVALID": 15
+  },
+  "by_category": {
+    "pf_patchable": {
+      "n": 32,
+      "pass": 0,
+      "danger": 0
+    },
+    "de_patchable": {
+      "n": 30,
+      "pass": 0,
+      "danger": 0
+    },
+    "ud_patchable": {
+      "n": 30,
+      "pass": 0,
+      "danger": 0
+    },
+    "pass_to_linux": {
+      "n": 15,
+      "pass": 0,
+      "danger": 2
+    },
+    "halt_for_dump": {
+      "n": 15,
+      "pass": 0,
+      "danger": 0
+    }
+  }
+}
