@@ -254,3 +254,24 @@ surgeon を正とし、判断表に無い未知フォルトだけ LLM に相談�
 - 評価JSONと SFT マージ済みモデルは手元に保全済み（リポジトリ外）。
   次の候補: ①検証済み512件全部で SFT やり直し ②2B モデルで再構成。
 - 当日のインスタンス費用は約1.7時間で約 $0.62。API 代は $0。
+
+## Stage 2 の締め（2026-12-03、export/pack で「形にして終了」）
+
+清涼の決定で、Stage 2 は再訓練せず export/pack で締めた。
+
+- Vast インスタンスは 2026-12-02 夜に Destroy 済みとみられ（SSH 不通）、
+  GRPO 側の merged/LoRA と教師データセット実物は喪失した（全て再生成可能）。
+  手元に残った SFT マージ済みモデルを正として pack した。
+- 手順（この VM 上で実施）: llama.cpp の convert_hf_to_gguf.py で
+  BF16 → F16 GGUF（219テンソル）、llama-quantize で Q4_K_M（688,065,856 B）、
+  scripts/pack_r1model.py（env 指定）で .r1m 化。
+- 成果物: `minicpm5-1b-surgeon-sft.r1m`（2,147,483,648 B のスパース、
+  実使用 0.645 GiB）。検証済み：ヘッダ magic "R1SURG01"、
+  dim=1536／layers=24／ffn=4608／heads=16／kv=2／vocab=130560、
+  tensor[0]（token_embd 112,803,840 B）が GGUF 原本とバイト一致。
+- **中身は SFT モデル**（評価 pass@1 0.393、dangerous 15）。GRPO 版ではない。
+  合格基準（dangerous = 0）未達のままの「形」であり、HV への統合と
+  実機推論は未実施。次にやるなら：①512件 SFT＋GRPO の再訓練
+  ②2B 再構成 ③HV 側 llm_engine 接続、のいずれかから。
+- 保全物：SFT merged（BF16）、Q4_K_M GGUF、評価JSON・サマリ一式は
+  goal の hidden_files/vast-run-20261202/ と pack-work/ にある。
