@@ -357,9 +357,9 @@ eval160_command:
     jnz     .nf_ok
     mov     rax, 60
 .nf_ok:
-    cmp     rax, 256
+    cmp     rax, EVAL160_MAX_FRAMES
     jbe     .nf_cap
-    mov     rax, 256
+    mov     rax, EVAL160_MAX_FRAMES
 .nf_cap:
     mov     [rel ev_n_frames], eax
 
@@ -373,13 +373,13 @@ eval160_command:
     mov     rsi, rdi
     lea     rdi, [rel ev_tape]
     xor     eax, eax
-    mov     ecx, 256 / 4
+    mov     ecx, EVAL160_MAX_FRAMES / 4
     rep     stosd
 
     lea     rdi, [rel ev_tape]
     xor     ecx, ecx
 .tape_lp:
-    cmp     ecx, 256
+    cmp     ecx, EVAL160_MAX_FRAMES
     jae     .tape_done
     movzx   eax, byte [rsi]
     call    hex_val
@@ -901,7 +901,7 @@ ev_exit_flag:   resd 1
 ev_tmp_nonbg:   resd 1
 ev_tmp_cols:    resd 1
 uniq_colors:    resd 64
-ev_tape:        resb 256
+ev_tape:        resb EVAL160_MAX_FRAMES
 ev_line_buf:    resb 512
 ev_src_buf:     resb ASM_SRC_MAX
 alignb 16

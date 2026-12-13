@@ -1,7 +1,8 @@
 ; ============================================================================
 ; sse2_compat.inc — VEX (AVX) scalar/xmm mnemonics -> plain SSE2 (x86-64 baseline)
 ;
-; Included only when SSE2=1 (math.asm, kernel.asm, runtime.asm, transformer.asm).
+; Included only when SSE2=1 (math.asm, kernel.asm, runtime.asm, transformer.asm,
+; syscalls.asm, and the dense GPU engine host code in 00-engine/kernels/sm86/dense).
 ; NASM lets a multi-line macro replace an instruction name,
 ; so existing scalar and 128-bit code assembles unchanged but emits legacy-SSE
 ; encodings. The packed 256-bit (ymm) kernels are NOT handled here: they have
@@ -109,6 +110,43 @@
 %endmacro
 %macro vmovq 2
     movq %1, %2
+%endmacro
+%macro vmovd 2
+    movd %1, %2
+%endmacro
+%macro vmovdqu 2                ; xmm/m128 only: a ymm operand fails to assemble
+    movdqu %1, %2
+%endmacro
+
+; ---- 128-bit integer ops ------------------------------------------------------
+%macro vpand 3
+    __V3C pand, %1, %2, %3
+%endmacro
+%macro vpor 3
+    __V3C por, %1, %2, %3
+%endmacro
+%macro vpxor 3
+    __V3C pxor, %1, %2, %3
+%endmacro
+%macro vpsrld 3                 ; d = a >> imm
+    __V3N psrld, %1, %2, %3
+%endmacro
+%macro vpunpcklwd 3
+    __V3N punpcklwd, %1, %2, %3
+%endmacro
+%macro vpunpckldq 3
+    __V3N punpckldq, %1, %2, %3
+%endmacro
+%macro vpunpckhdq 3
+    __V3N punpckhdq, %1, %2, %3
+%endmacro
+%macro vpbroadcastd 2           ; xmm, m32 (AVX2) -> load + splat
+    movd %1, %2
+    pshufd %1, %1, 0
+%endmacro
+
+; Without VEX code there is no dirty upper state to clear.
+%macro vzeroupper 0
 %endmacro
 
 ; ---- scalar FMA3 (math.asm's FP64 sin/cos/log/exp) -> mul+add ------------------

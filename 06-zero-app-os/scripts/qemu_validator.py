@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Parallel QEMU KVM Ring-3 Validator for Zero-App Ephemeral OS (160x120 v1 ABI).
+Parallel QEMU ring-3 validator for Zero-App Ephemeral OS (160x120 v1 ABI).
 Used by:
   1. Stage 2.2 compact golden-app verification
   2. DeepSeek API dataset generation & #PF repair filtering
@@ -62,13 +62,25 @@ class EvalResult:
     png_path: str = ""
 
 
+def _accel_args():
+    mode = os.environ.get("ZERO_APP_QEMU_ACCEL", "auto")
+    if mode == "auto":
+        mode = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
+    if mode == "kvm":
+        return ["-accel", "kvm", "-cpu", "host"]
+    if mode == "tcg":
+        return ["-accel", "tcg", "-cpu", "max"]
+    raise ValueError("ZERO_APP_QEMU_ACCEL must be auto, kvm or tcg")
+
+
 class QemuSlot:
-    """One persistent lightweight QEMU KVM 128 MiB VM slot with COM1 + optional QMP."""
+    """One persistent QEMU VM with COM1 and optional QMP."""
 
     def __init__(self, kernel_path: str, slot_id: int, enable_qmp: bool = False):
         self.kernel_path = kernel_path
         self.slot_id = slot_id
         self.enable_qmp = enable_qmp
+        self.accel = _accel_args()
         self.tmpdir = tempfile.mkdtemp(prefix=f"zapp_slot{slot_id}_")
         self.ser_sock_path = os.path.join(self.tmpdir, "serial.sock")
         self.qmp_sock_path = os.path.join(self.tmpdir, "qmp.sock")
@@ -78,7 +90,11 @@ class QemuSlot:
         self.ser_buf = ""
         self.qmp_buf = b""
         self.lock = threading.Lock()
-        self.start()
+        try:
+            self.start()
+        except BaseException:
+            self.cleanup()
+            raise
 
     def start(self):
         self.stop()
@@ -87,10 +103,11 @@ class QemuSlot:
                 os.remove(p)
         cmd = [
             "qemu-system-x86_64",
-            "-enable-kvm", "-cpu", "host",
+            *self.accel,
             "-m", "128M", "-smp", "1",
             "-vga", "std", "-display", "none",
-            "-serial", f"unix:{self.ser_sock_path},server,nowait",
+            "-serial", f"unix:{self.ser_sock_path},server=on,wait=on",
+            "-nic", "none",
             "-kernel", self.kernel_path,
         ]
         if self.enable_qmp:
@@ -103,7 +120,11 @@ class QemuSlot:
                 self.ser.connect(self.ser_sock_path)
                 break
             except OSError:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f"QEMU exited with status {self.proc.returncode} before COM1 connected")
                 time.sleep(0.03)
+        else:
+            raise TimeoutError("QEMU did not accept a COM1 connection")
         self.ser_buf = ""
         self._read_until("zero-app> ", timeout=8.0)
 
@@ -231,6 +252,7 @@ class QemuSlot:
                 self.proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait()
         self.proc = None
 
     def cleanup(self):
@@ -335,8 +357,15 @@ def compute_reward(r_idle: Dict[str, Any], r_act: Optional[Dict[str, Any]], requ
 
 class QemuValidatorPool:
     def __init__(self, kernel_path: str, n_workers: int = 8, enable_qmp: bool = False):
-        self.slots = [QemuSlot(kernel_path, i, enable_qmp=enable_qmp) for i in range(n_workers)]
-        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=n_workers)
+        self.slots = []
+        try:
+            for i in range(n_workers):
+                self.slots.append(QemuSlot(kernel_path, i, enable_qmp=enable_qmp))
+            self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=n_workers)
+        except BaseException:
+            for slot in self.slots:
+                slot.cleanup()
+            raise
         self._rr = 0
         self._rr_lock = threading.Lock()
 

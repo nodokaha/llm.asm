@@ -1,0 +1,537 @@
+// Step 4b kernels of the Kepler GK210 (SM37, Tesla K80) pack, in PTX.
+//
+// kernels_sm37.asm holds the same kernels as NASM source. Each was written
+// here first and compiled with CUDA 11.4 ptxas, the last release that targets
+// sm_37:
+//
+//     ptxas -arch=sm_37 kernels_sm37.ptx -o kernels_sm37.cubin
+//
+// and its SASS, schedule bytes included, was then written into
+// kernels_sm37.asm with the sass_sm37.inc macros. test_kernels_sm37.py
+// requires the NASM pack to equal ptxas's bytes when PTXAS_SM37 is set, and
+// runs the pack on the SM37 emulator against NumPy either way.
+//
+// Each kernel computes what its SM86 counterpart in
+// kernels/sm86/dense/kernels_sm86.asm computes, with the same parameters in
+// the same order, from c[0x0][0x140] instead of c[0x0][0x160], and the same
+// grid and block. Rules for these reference sources:
+// - every FP32 operation has an explicit rounding mode (.rn), so that ptxas
+//   neither fuses a multiply and an add nor reorders anything;
+// - approximate functions use their .ftz form, which is one MUFU;
+// - the block size is fixed with .reqntid, and loops step by constants;
+// - loops are not unrolled (.pragma "nounroll"), as in the SM86 pack;
+// - shuffles are shfl.sync with all 32 lanes in the mask: the whole warp
+//   takes part. ptxas emits the same SHFL.BFLY as for the deprecated shfl.
+
+.version 7.4
+.target sm_37
+.address_size 64
+
+// ----------------------------------------------------------------------------
+// k_embed_dequant: out[i] = int8 weight * FP16 scale, for row state[0] of the
+// Q8_0 embedding matrix. A row holds dim int8 weights, then one FP16 scale for
+// each 32 of them: row_stride = dim + dim / 16 bytes.
+// grid = ceil(dim / 256), block = 256.
+// ----------------------------------------------------------------------------
+.visible .entry k_embed_dequant(.param .u64 emb, .param .u64 out, .param .u64 state,
+                                .param .u32 dim, .param .u32 row_stride)
+.reqntid 256, 1, 1
+{
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<12>;
+    .reg .f32 %f<4>;
+    .reg .b64 %rd<16>;
+
+    ld.param.u64 %rd1, [emb];
+    ld.param.u64 %rd2, [out];
+    ld.param.u64 %rd3, [state];
+    ld.param.u32 %r1, [dim];
+    ld.param.u32 %r2, [row_stride];
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.s32 %r5, %r3, 256, %r4;              // i
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra DONE;
+    cvta.to.global.u64 %rd4, %rd3;
+    ld.global.u32 %r6, [%rd4];                  // token id
+    cvta.to.global.u64 %rd5, %rd1;
+    mul.wide.u32 %rd6, %r6, %r2;
+    add.s64 %rd7, %rd5, %rd6;                   // the token's row
+    cvt.u64.u32 %rd8, %r5;
+    add.s64 %rd9, %rd7, %rd8;
+    ld.global.nc.s8 %r7, [%rd9];                // weight i
+    shr.u32 %r8, %r5, 5;
+    shl.b32 %r9, %r8, 1;
+    add.s32 %r10, %r9, %r1;                     // dim + (i / 32) * 2
+    cvt.u64.u32 %rd10, %r10;
+    add.s64 %rd11, %rd7, %rd10;
+    ld.global.nc.u16 %h1, [%rd11];              // its block's scale
+    cvt.f32.f16 %f1, %h1;
+    cvt.rn.f32.s32 %f2, %r7;
+    mul.rn.f32 %f3, %f2, %f1;
+    cvta.to.global.u64 %rd12, %rd2;
+    mul.wide.u32 %rd13, %r5, 4;
+    add.s64 %rd14, %rd12, %rd13;
+    st.global.f32 [%rd14], %f3;
+DONE:
+    ret;
+}
+
+// ----------------------------------------------------------------------------
+// k_rmsnorm: out[i] = (in[i] * rsqrt(sum(in^2) * inv_dim + eps)) * w[i].
+// dim is a multiple of 4. Thread t sums in[4t..4t+3], in[4t+1024..], ... with
+// one FMA each; a warp adds its 32 sums in a butterfly; warp 0 adds the 8
+// warps' sums the same way.
+// grid = 1, block = 256, shared = 36 bytes.
+// ----------------------------------------------------------------------------
+.visible .entry k_rmsnorm(.param .u64 out, .param .u64 in, .param .u64 w,
+                          .param .u32 dim, .param .f32 eps, .param .f32 inv_dim)
+.reqntid 256, 1, 1
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<16>;
+    .reg .f32 %f<24>;
+    .reg .b64 %rd<16>;
+    .shared .align 4 .b8 rms_red[36];           // 8 warp sums, then the factor
+
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [in];
+    ld.param.u64 %rd3, [w];
+    ld.param.u32 %r1, [dim];
+    ld.param.f32 %f1, [eps];
+    ld.param.f32 %f2, [inv_dim];
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+    cvta.to.global.u64 %rd6, %rd3;
+    mov.u32 %r2, %tid.x;
+    and.b32 %r3, %r2, 31;                       // lane
+    shr.u32 %r4, %r2, 5;                        // warp
+    shl.b32 %r5, %r2, 2;                        // i = 4 * tid
+    mov.f32 %f3, 0f00000000;
+    mov.u32 %r6, %r5;
+SUM:
+    .pragma "nounroll";
+    setp.ge.u32 %p1, %r6, %r1;
+    @%p1 bra REDUCE;
+    mul.wide.u32 %rd7, %r6, 4;
+    add.s64 %rd8, %rd5, %rd7;
+    ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd8];
+    fma.rn.f32 %f3, %f4, %f4, %f3;
+    fma.rn.f32 %f3, %f5, %f5, %f3;
+    fma.rn.f32 %f3, %f6, %f6, %f3;
+    fma.rn.f32 %f3, %f7, %f7, %f3;
+    add.s32 %r6, %r6, 1024;
+    bra SUM;
+REDUCE:
+    shfl.sync.bfly.b32 %f8, %f3, 16, 31, 0xffffffff;
+    add.rn.f32 %f3, %f3, %f8;
+    shfl.sync.bfly.b32 %f8, %f3, 8, 31, 0xffffffff;
+    add.rn.f32 %f3, %f3, %f8;
+    shfl.sync.bfly.b32 %f8, %f3, 4, 31, 0xffffffff;
+    add.rn.f32 %f3, %f3, %f8;
+    shfl.sync.bfly.b32 %f8, %f3, 2, 31, 0xffffffff;
+    add.rn.f32 %f3, %f3, %f8;
+    shfl.sync.bfly.b32 %f8, %f3, 1, 31, 0xffffffff;
+    add.rn.f32 %f3, %f3, %f8;
+    setp.ne.s32 %p2, %r3, 0;
+    mov.u32 %r7, rms_red;
+    shl.b32 %r8, %r4, 2;
+    add.s32 %r9, %r7, %r8;
+    @!%p2 st.shared.f32 [%r9], %f3;
+    bar.sync 0;
+    setp.ne.s32 %p3, %r4, 0;
+    @%p3 bra SCALE;
+    and.b32 %r10, %r3, 7;                       // warp 0: lane l reads warp l & 7
+    shl.b32 %r11, %r10, 2;
+    add.s32 %r12, %r7, %r11;
+    ld.shared.f32 %f9, [%r12];
+    shfl.sync.bfly.b32 %f10, %f9, 4, 31, 0xffffffff;
+    add.rn.f32 %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 2, 31, 0xffffffff;
+    add.rn.f32 %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 1, 31, 0xffffffff;
+    add.rn.f32 %f9, %f9, %f10;
+    fma.rn.f32 %f11, %f9, %f2, %f1;
+    rsqrt.approx.ftz.f32 %f12, %f11;
+    @!%p2 st.shared.f32 [rms_red+32], %f12;
+SCALE:
+    bar.sync 0;
+    ld.shared.f32 %f13, [rms_red+32];
+    mov.u32 %r6, %r5;
+WRITE:
+    .pragma "nounroll";
+    setp.ge.u32 %p1, %r6, %r1;
+    @%p1 bra DONE;
+    mul.wide.u32 %rd7, %r6, 4;
+    add.s64 %rd8, %rd5, %rd7;
+    add.s64 %rd9, %rd6, %rd7;
+    add.s64 %rd10, %rd4, %rd7;
+    ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd8];
+    ld.global.nc.v4.f32 {%f14, %f15, %f16, %f17}, [%rd9];
+    mul.rn.f32 %f4, %f4, %f13;
+    mul.rn.f32 %f5, %f5, %f13;
+    mul.rn.f32 %f6, %f6, %f13;
+    mul.rn.f32 %f7, %f7, %f13;
+    mul.rn.f32 %f4, %f4, %f14;
+    mul.rn.f32 %f5, %f5, %f15;
+    mul.rn.f32 %f6, %f6, %f16;
+    mul.rn.f32 %f7, %f7, %f17;
+    st.global.v4.f32 [%rd10], {%f4, %f5, %f6, %f7};
+    add.s32 %r6, %r6, 1024;
+    bra WRITE;
+DONE:
+    ret;
+}
+
+// ----------------------------------------------------------------------------
+// k_matvec_q8_0: y[row] = sum over k of w[row][k] * x[k], or y[row] += that
+// when add_res != 0. A row of w holds K int8 weights, then one FP16 scale for
+// each 32 of them (row_stride = K + K / 16). K is a multiple of 256.
+// K=0 skips input loads; the empty dot product is +0 before adding any residual.
+// One warp per row, four rows per block. Each pass, lane l takes 8 weights
+// k = 256 * pass + 8 * l .. + 7: two partial sums, a then b, alternate over
+// the 8 products; their sum times the block's scale is added to the lane's
+// sum with one FMA. The warp then adds its 32 sums in a butterfly.
+// grid = ceil(M / 4), block = 128.
+// ----------------------------------------------------------------------------
+.visible .entry k_matvec_q8_0(.param .u64 y, .param .u64 w, .param .u64 x,
+                              .param .u32 M, .param .u32 K, .param .u32 row_stride,
+                              .param .u32 add_res)
+.reqntid 128, 1, 1
+{
+    .reg .pred %p<4>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<32>;
+    .reg .f32 %f<40>;
+    .reg .b64 %rd<20>;
+
+    ld.param.u64 %rd1, [y];
+    ld.param.u64 %rd2, [w];
+    ld.param.u64 %rd3, [x];
+    ld.param.u32 %r1, [M];
+    ld.param.u32 %r2, [K];
+    ld.param.u32 %r3, [row_stride];
+    ld.param.u32 %r4, [add_res];
+    mov.u32 %r5, %tid.x;
+    mov.u32 %r6, %ctaid.x;
+    and.b32 %r7, %r5, 31;                       // lane
+    shr.u32 %r8, %r5, 5;                        // warp
+    mad.lo.s32 %r9, %r6, 4, %r8;                // row
+    setp.ge.u32 %p1, %r9, %r1;
+    @%p1 bra DONE;
+    shr.u32 %r13, %r2, 8;                       // passes
+    mov.f32 %f1, 0f00000000;
+    setp.eq.s32 %p2, %r13, 0;
+    @%p2 bra REDUCE;                            // K=0: no input loads
+    cvta.to.global.u64 %rd4, %rd2;
+    mul.wide.u32 %rd5, %r9, %r3;
+    add.s64 %rd6, %rd4, %rd5;                   // the row
+    mul.wide.u32 %rd7, %r7, 8;
+    add.s64 %rd8, %rd6, %rd7;                   // its weights for this lane
+    shr.u32 %r10, %r7, 2;
+    shl.b32 %r11, %r10, 1;
+    add.s32 %r12, %r11, %r2;
+    cvt.u64.u32 %rd9, %r12;
+    add.s64 %rd10, %rd6, %rd9;                  // their scale
+    cvta.to.global.u64 %rd11, %rd3;
+    mul.wide.u32 %rd12, %r7, 32;
+    add.s64 %rd13, %rd11, %rd12;                // x for this lane
+PASS:
+    .pragma "nounroll";
+    ld.global.nc.v2.u32 {%r14, %r15}, [%rd8];
+    ld.global.nc.u16 %h1, [%rd10];
+    ld.global.nc.v4.f32 {%f2, %f3, %f4, %f5}, [%rd13];
+    ld.global.nc.v4.f32 {%f6, %f7, %f8, %f9}, [%rd13+16];
+    bfe.s32 %r16, %r14, 0, 8;
+    bfe.s32 %r17, %r14, 8, 8;
+    bfe.s32 %r18, %r14, 16, 8;
+    shr.s32 %r19, %r14, 24;
+    bfe.s32 %r20, %r15, 0, 8;
+    bfe.s32 %r21, %r15, 8, 8;
+    bfe.s32 %r22, %r15, 16, 8;
+    shr.s32 %r23, %r15, 24;
+    cvt.rn.f32.s32 %f10, %r16;
+    cvt.rn.f32.s32 %f11, %r17;
+    cvt.rn.f32.s32 %f12, %r18;
+    cvt.rn.f32.s32 %f13, %r19;
+    cvt.rn.f32.s32 %f14, %r20;
+    cvt.rn.f32.s32 %f15, %r21;
+    cvt.rn.f32.s32 %f16, %r22;
+    cvt.rn.f32.s32 %f17, %r23;
+    mul.rn.f32 %f18, %f10, %f2;                 // a
+    mul.rn.f32 %f19, %f11, %f3;                 // b
+    fma.rn.f32 %f18, %f12, %f4, %f18;
+    fma.rn.f32 %f19, %f13, %f5, %f19;
+    fma.rn.f32 %f18, %f14, %f6, %f18;
+    fma.rn.f32 %f19, %f15, %f7, %f19;
+    fma.rn.f32 %f18, %f16, %f8, %f18;
+    fma.rn.f32 %f19, %f17, %f9, %f19;
+    add.rn.f32 %f20, %f18, %f19;
+    cvt.f32.f16 %f21, %h1;
+    fma.rn.f32 %f1, %f20, %f21, %f1;
+    add.s64 %rd8, %rd8, 256;
+    add.s64 %rd10, %rd10, 16;
+    add.s64 %rd13, %rd13, 1024;
+    add.s32 %r13, %r13, -1;
+    setp.ne.s32 %p2, %r13, 0;
+    @%p2 bra PASS;
+REDUCE:
+    shfl.sync.bfly.b32 %f22, %f1, 16, 31, 0xffffffff;
+    add.rn.f32 %f1, %f1, %f22;
+    shfl.sync.bfly.b32 %f22, %f1, 8, 31, 0xffffffff;
+    add.rn.f32 %f1, %f1, %f22;
+    shfl.sync.bfly.b32 %f22, %f1, 4, 31, 0xffffffff;
+    add.rn.f32 %f1, %f1, %f22;
+    shfl.sync.bfly.b32 %f22, %f1, 2, 31, 0xffffffff;
+    add.rn.f32 %f1, %f1, %f22;
+    shfl.sync.bfly.b32 %f22, %f1, 1, 31, 0xffffffff;
+    add.rn.f32 %f1, %f1, %f22;
+    setp.ne.s32 %p2, %r7, 0;
+    @%p2 bra DONE;
+    cvta.to.global.u64 %rd14, %rd1;
+    mul.wide.u32 %rd15, %r9, 4;
+    add.s64 %rd16, %rd14, %rd15;
+    setp.eq.s32 %p3, %r4, 0;
+    @%p3 bra STORE;
+    ld.global.f32 %f23, [%rd16];
+    add.rn.f32 %f1, %f1, %f23;
+STORE:
+    st.global.f32 [%rd16], %f1;
+DONE:
+    ret;
+}
+
+// ----------------------------------------------------------------------------
+// Argmax over the logits, in two kernels. The result is the index of the
+// largest logit, the smallest such index on ties. NaN logits are skipped, and
+// if no logit is larger than -inf the result is 0.
+//
+// k_argmax_p1: block b's winner goes to scratch[b] (value) and scratch[64 + b]
+// (index), as FP32 and u32. Thread t of block b reads logits[4n..4n+3] for
+// n = 256 b + t, then n + 16384, ...; vocab_size is a multiple of 4.
+// grid = 64, block = 256, shared = 64 bytes.
+// k_argmax_p2: one warp reduces the 64 winners and writes the index to the
+// u32 at state + 8 bytes. grid = 1, block = 32.
+// ----------------------------------------------------------------------------
+.visible .entry k_argmax_p1(.param .u64 logits, .param .u64 scratch, .param .u32 vocab_size)
+.reqntid 256, 1, 1
+{
+    .reg .pred %p<8>;
+    .reg .b32 %r<24>;
+    .reg .f32 %f<16>;
+    .reg .b64 %rd<12>;
+    .shared .align 4 .b8 am_red[64];            // 8 values, then 8 indices
+
+    ld.param.u64 %rd1, [logits];
+    ld.param.u64 %rd2, [scratch];
+    ld.param.u32 %r1, [vocab_size];
+    cvta.to.global.u64 %rd3, %rd1;
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, %ctaid.x;
+    and.b32 %r4, %r2, 31;                       // lane
+    shr.u32 %r5, %r2, 5;                        // warp
+    mad.lo.s32 %r6, %r3, 256, %r2;
+    shl.b32 %r6, %r6, 2;                        // i
+    mov.f32 %f1, 0fFF800000;                    // best value: -inf
+    mov.u32 %r7, 0;                             // best index
+SCAN:
+    .pragma "nounroll";
+    setp.ge.u32 %p1, %r6, %r1;
+    @%p1 bra REDUCE;
+    mul.wide.u32 %rd4, %r6, 4;
+    add.s64 %rd5, %rd3, %rd4;
+    ld.global.nc.v4.f32 {%f2, %f3, %f4, %f5}, [%rd5];
+    setp.gt.f32 %p2, %f2, %f1;
+    selp.f32 %f1, %f2, %f1, %p2;
+    selp.b32 %r7, %r6, %r7, %p2;
+    add.s32 %r8, %r6, 1;
+    setp.gt.f32 %p2, %f3, %f1;
+    selp.f32 %f1, %f3, %f1, %p2;
+    selp.b32 %r7, %r8, %r7, %p2;
+    add.s32 %r8, %r6, 2;
+    setp.gt.f32 %p2, %f4, %f1;
+    selp.f32 %f1, %f4, %f1, %p2;
+    selp.b32 %r7, %r8, %r7, %p2;
+    add.s32 %r8, %r6, 3;
+    setp.gt.f32 %p2, %f5, %f1;
+    selp.f32 %f1, %f5, %f1, %p2;
+    selp.b32 %r7, %r8, %r7, %p2;
+    add.s32 %r6, %r6, 65536;
+    bra SCAN;
+REDUCE:
+    // Take the other lane's pair if its value is larger, or equal with a
+    // smaller index.
+    shfl.sync.bfly.b32 %f6, %f1, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 16, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 8, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 4, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 2, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 1, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    setp.ne.s32 %p5, %r4, 0;
+    mov.u32 %r10, am_red;
+    shl.b32 %r11, %r5, 2;
+    add.s32 %r12, %r10, %r11;
+    @!%p5 st.shared.f32 [%r12], %f1;
+    @!%p5 st.shared.u32 [%r12+32], %r7;
+    bar.sync 0;
+    setp.ne.s32 %p6, %r5, 0;
+    @%p6 bra DONE;
+    and.b32 %r13, %r4, 7;                       // warp 0: lane l reads warp l & 7
+    shl.b32 %r14, %r13, 2;
+    add.s32 %r15, %r10, %r14;
+    ld.shared.f32 %f1, [%r15];
+    ld.shared.u32 %r7, [%r15+32];
+    shfl.sync.bfly.b32 %f6, %f1, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 4, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 2, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 1, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    @%p5 bra DONE;
+    cvta.to.global.u64 %rd6, %rd2;
+    mul.wide.u32 %rd7, %r3, 4;
+    add.s64 %rd8, %rd6, %rd7;
+    st.global.f32 [%rd8], %f1;
+    st.global.u32 [%rd8+256], %r7;
+DONE:
+    ret;
+}
+
+.visible .entry k_argmax_p2(.param .u64 scratch, .param .u64 state)
+.reqntid 32, 1, 1
+{
+    .reg .pred %p<8>;
+    .reg .b32 %r<16>;
+    .reg .f32 %f<8>;
+    .reg .b64 %rd<12>;
+
+    ld.param.u64 %rd1, [scratch];
+    ld.param.u64 %rd2, [state];
+    mov.u32 %r1, %tid.x;
+    cvta.to.global.u64 %rd3, %rd1;
+    mul.wide.u32 %rd4, %r1, 4;
+    add.s64 %rd5, %rd3, %rd4;
+    ld.global.f32 %f1, [%rd5];                  // winner of block l
+    ld.global.u32 %r7, [%rd5+256];
+    ld.global.f32 %f6, [%rd5+128];              // winner of block l + 32
+    ld.global.u32 %r9, [%rd5+384];
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 16, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 8, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 4, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 2, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    shfl.sync.bfly.b32 %f6, %f1, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %r9, %r7, 1, 31, 0xffffffff;
+    setp.gt.f32 %p2, %f6, %f1;
+    setp.eq.f32 %p3, %f6, %f1;
+    setp.lt.u32 %p4, %r9, %r7;
+    and.pred %p3, %p3, %p4;
+    or.pred %p2, %p2, %p3;
+    selp.f32 %f1, %f6, %f1, %p2;
+    selp.b32 %r7, %r9, %r7, %p2;
+    setp.ne.s32 %p5, %r1, 0;
+    @%p5 bra DONE;
+    cvta.to.global.u64 %rd6, %rd2;
+    st.global.u32 [%rd6+8], %r7;
+DONE:
+    ret;
+}

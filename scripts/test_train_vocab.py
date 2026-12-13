@@ -73,6 +73,38 @@ class TrainingDataTests(unittest.TestCase):
         self.assertEqual(self.batch("batch_x.bin"), [0] * 4)
         self.assertEqual(self.batch("batch_y.bin"), [0] * 4)
 
+    def test_sampling_uses_the_checkpoint_context_and_slides_at_its_boundary(self):
+        self.data.write_bytes(b"ab" * 96)
+        self.train("--seq", "4", "--save", self.checkpoint).check_returncode()
+        checkpoint = self.checkpoint.read_bytes()
+        d, v = 16, 2
+        weights = bytearray(len(checkpoint) - 576)
+        # Q and K stay zero, so attention averages V across the context.
+        # A visible 'a' contributes a positive value and makes 'b' win; if
+        # every visible byte is 'b', the zero logits tie and 'a' wins.
+        for i in (0, v * d, v * d + d + 2 * d * d,
+                  v * d + d + 3 * d * d, len(weights) // 4 - (v + 1) * d,
+                  len(weights) // 4 - d):
+            struct.pack_into("<f", weights, i * 4, 1.0)
+        for context, prompt, continuation in (
+            (4, "abbb", "ba"),             # append then drop 'a'
+            (4, "bbabbb", "ba"),           # wrap the prompt, keeping 'a'
+            (4, "abbbb", "a"),             # drop 'a' from the prompt
+            (4097, "a" + "b" * 4096, "b"),
+            (4097, "bb" + "a" + "b" * 4096, "b"),
+        ):
+            with self.subTest(context=context, prompt_length=len(prompt)):
+                header = bytearray(checkpoint[:576])
+                struct.pack_into("<I", header, 28, context)
+                self.checkpoint.write_bytes(header + weights)
+                result = subprocess.run(
+                    [BINARY, "--load", self.checkpoint, "--sample-only", "--prompt", prompt,
+                     "--sample-tokens", str(len(continuation)), "--temp", "0", "-t", "1"],
+                    check=True, capture_output=True, timeout=20,
+                )
+                self.assertTrue(result.stdout.startswith(prompt.encode()))
+                self.assertEqual(result.stdout[len(prompt):], (continuation + "\n").encode())
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):

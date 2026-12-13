@@ -45,12 +45,17 @@ global console_write_cstr
 global console_write_hex64
 global console_write_dec
 global console_readline
+global console_readline_checked
 global pic_remap_and_mask
 global pit_delay_us
 global timer_init
 global timer_ns
 global apic_timer_init
 global ps2_init
+extern usb2ps2_init
+extern usb2ps2_poll
+extern usb2ps2_kbd_byte
+extern usb2ps2_mouse_byte
 global ps2_poll_all
 global ps2_pop_key
 global ps2_flush_keys
@@ -105,6 +110,8 @@ serial_putc:
 serial_try_getc:
     mov     dx, COM1_LSR
     in      al, dx
+    cmp     al, 0xFF                    ; floating bus: no UART (would look like data ready forever)
+    je      .none
     test    al, 0x01
     jz      .none
     mov     dx, COM1_PORT
@@ -798,7 +805,15 @@ fb_console_putc:
 .bs:
     mov     eax, [rel fbc_col]
     test    eax, eax
-    jz      .ret
+    jnz     .bs_erase
+    cmp     dword [rel fbc_row], 0
+    je      .ret
+    dec     dword [rel fbc_row]
+    mov     eax, FBC_COLS
+    mov     ecx, SPLIT_COLS
+    cmp     dword [rel g_split_mode], 0
+    cmovne  eax, ecx
+.bs_erase:
     dec     eax
     mov     [rel fbc_col], eax
     mov     edi, eax
@@ -928,13 +943,24 @@ console_write_dec:
     pop     rbx
     ret
 
-; int64 console_readline(char *buf in rdi, uint64 max_len in rsi)
+; rdi = buffer, rsi = capacity including NUL. Returns stored length or -1 on Ctrl-D.
 console_readline:
+    mov     rdx, -1
+    jmp     console_readline_impl
+
+; Same arguments, but returns CONSOLE_LINE_TOO_LONG if the submitted line was truncated.
+console_readline_checked:
+    xor     edx, edx
+
+console_readline_impl:
     push    rbx
     push    r12
     push    r13
+    push    r14
+    sub     rsp, 8
     mov     r12, rdi
     lea     r13, [rsi - 1]
+    mov     r14, rdx                    ; excess bytes, or -1 for source input
     xor     ebx, ebx
 
 .poll:
@@ -969,7 +995,7 @@ console_readline:
     cmp     eax, 0x20
     jb      .poll
     cmp     rbx, r13
-    jae     .poll
+    jae     .full
 
     mov     [r12 + rbx], al
     inc     rbx
@@ -977,7 +1003,15 @@ console_readline:
     call    console_putc
     jmp     .poll
 
+.full:
+    test    r14, r14
+    js      .poll
+    inc     r14
+    jmp     .poll
+
 .got_bs:
+    test    r14, r14
+    jg      .bs_excess
     test    rbx, rbx
     jz      .poll
     dec     rbx
@@ -987,8 +1021,14 @@ console_readline:
     call    serial_putc
     mov     al, 8
     call    serial_putc
+    cmp     byte [r12 + rbx], 0x7E
+    ja      .poll
     mov     dil, 8
     call    fb_console_putc
+    jmp     .poll
+
+.bs_excess:
+    dec     r14
     jmp     .poll
 
 .got_cr:
@@ -998,6 +1038,12 @@ console_readline:
     mov     edi, 10
     call    console_putc
     mov     rax, rbx
+    test    r14, r14
+    jle     .done
+    mov     rax, CONSOLE_LINE_TOO_LONG
+.done:
+    add     rsp, 8
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -1006,10 +1052,7 @@ console_readline:
 .got_eof:
     mov     byte [r12 + rbx], 0
     mov     rax, -1
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
+    jmp     .done
 
 ; ============================================================================
 ; 4. 8259 PIC Remap & Mask + PIT Ch2 / RDTSC + 1 kHz Local APIC Timer
@@ -1303,6 +1346,9 @@ ps2_init:
     mov     dword [rel key_ring_head], 0
     mov     dword [rel key_ring_tail], 0
     mov     byte [rel g_esc_pressed], 0
+    ; USB keyboard/mouse (xHCI) presented through the same byte path
+    mov     edi, [rel g_tsc_mhz]        ; calibrated by timer_init
+    call    usb2ps2_init
     ret
 
 ; void ps2_poll_all(void)
@@ -1313,10 +1359,13 @@ ps2_poll_all:
     push    r12
     lea     r12, [rel g_abi_page + 0x40] ; InputState *
     mov     ebx, 32                      ; bound work per poll to max 32 bytes
+    call    usb2ps2_poll
 .drain_lp:
     in      al, PS2_STATUS
+    cmp     al, 0xFF                     ; floating bus: no i8042 present
+    je      .try_usb
     test    al, 0x01                     ; Output buffer full?
-    jz      .done
+    jz      .try_usb
     mov     cl, al                       ; save status
     xor     eax, eax
     in      al, PS2_DATA
@@ -1324,6 +1373,7 @@ ps2_poll_all:
     jnz     .handle_mouse
 
     ; --- PS/2 Keyboard Byte (al = scancode set 1) ---
+.kbd_byte:
     cmp     al, 0xE0
     je      .next_byte
     cmp     al, 0xE1
@@ -1469,6 +1519,15 @@ ps2_poll_all:
     pop     r12
     pop     rbx
     ret
+
+.try_usb:
+    call    usb2ps2_kbd_byte
+    test    eax, eax
+    jns     .kbd_byte
+    call    usb2ps2_mouse_byte
+    test    eax, eax
+    jns     .handle_mouse
+    jmp     .done
 
 ; int32 ps2_pop_key(void) -> eax = ASCII or -1
 ps2_flush_keys:

@@ -32,7 +32,7 @@ HDR = {
     "max_seq": (36, "<I"), "flags": (60, "<I"),
     "off_tokenizer": (64, "<Q"), "off_embed": (72, "<Q"), "off_layers": (80, "<Q"),
     "layer_stride": (88, "<Q"), "off_final_norm": (96, "<Q"), "file_size": (104, "<Q"),
-    "off_lm_head": (112, "<Q"),
+    "off_lm_head": (112, "<Q"), "q4_mask": (120, "<I"),
 }
 # tokenizer section header: table -> (offset of its u64 field, table bytes)
 TOK = {
@@ -48,6 +48,10 @@ MSG_RANGE = "error: a tensor in the model header lies outside the file\n"
 MSG_TOKHDR = "error: tokenizer section header lies outside the file\n"
 MSG_TOK = "error: a tokenizer table lies outside the file\n"
 MSG_TOKOFFS = "error: tokenizer token offsets descend or run past the token bytes\n"
+MSG_Q4FLAG = "error: Q4 flags are not valid on a v1/v2 .asmbin\n"
+MSG_Q4 = "error: Q4 version, mask or block size is invalid\n"
+MSG_Q4EMBED = "error: Q4 embedding / LM head flag is only valid when embeddings are tied\n"
+MSG_LOAD = "error: failed to load .asmbin model\n"
 
 
 def align64(n):
@@ -109,6 +113,68 @@ def get(data, at, fmt):
     return struct.unpack_from(fmt, data, at)[0]
 
 
+V4_DIM = 64
+
+
+def v4_layer_rows(dim, q4_mask):
+    """Return (offset, row stride) of Q, K, V, O, gate, up, down; and the layer stride."""
+    layer = 16 * dim                                  # 4 norm vectors
+    rows = []
+    for proj in range(7):
+        row = (dim >> bool((q4_mask or 0x7F) & (1 << proj))) + (dim >> 4)
+        layer = align64(layer)
+        rows.append((layer, row))
+        layer += dim * row
+    return rows, align64(layer)
+
+
+def make_asmbin_v4(*, q4_mask=0x7F, q4_embed=False, q4k=False):
+    """Valid tied v4 model with a single layer; scales are zero until populated."""
+    dim = 256 if q4k else V4_DIM
+    row_embed = (dim >> q4_embed) + (dim >> 4)
+    tok = bytearray(64)
+    pos = 64
+    for name, data in (
+            ("b2t", struct.pack("<256I", *range(256))),
+            ("offsets", struct.pack(f"<{VOCAB + 1}I", *(min(i, 256) for i in range(VOCAB + 1)))),
+            ("bytes", bytes(range(256))),
+            ("ht", struct.pack("<QII", 0, 0, 0xFFFFFFFF) * HT_SLOTS)):
+        struct.pack_into("<Q", tok, TOK[name][0], pos)
+        tok += data
+        tok += bytes(align64(len(tok)) - len(tok))
+        pos = len(tok)
+
+    _, layer = v4_layer_rows(dim, q4_mask)
+    off_tok = 128
+    off_embed = align64(off_tok + len(tok))
+    off_layers = align64(off_embed + VOCAB * row_embed)
+    off_norm = off_layers + layer
+    size = align64(off_norm + dim * 4)
+    flags = 1 | 2 | 4 | 8                 # tied, QK-norm, fp16, Q4_LAYERS
+    flags |= (16 if q4_embed else 0) | (32 if q4k else 0)
+    header = struct.pack(
+        "<4sIIIIIIIIIffIIIIQQQQQQQI4s", b"ASML", 4, dim, dim, 1, 1, 1, dim, VOCAB, 64,
+        1e-6, 1e6, 151645, 151643, HT_SLOTS - 1, flags,
+        off_tok, off_embed, off_layers, layer, off_norm, size,
+        0, q4_mask, bytes(4))
+    data = bytearray(size)
+    data[:128] = header
+    data[off_tok:off_tok + len(tok)] = tok
+    return data
+
+
+
+def make_untied_q4_embed():
+    """v4 with Q4 layers, Q4-embed flag, and an untied (Q8) lm_head — inconsistent."""
+    data = bytearray(make_asmbin_v4())
+    off_lm_head = len(data)
+    size = align64(off_lm_head + VOCAB * (V4_DIM + (V4_DIM >> 4)))
+    data += bytes(size - off_lm_head)
+    flags = (get(data, *HDR["flags"]) & ~1) | 16  # clear tied, set FLAG_Q4_EMBED
+    for name, value in (("flags", flags), ("off_lm_head", off_lm_head), ("file_size", size)):
+        struct.pack_into(HDR[name][1], data, HDR[name][0], value)
+    return data
+
 class ModelCheckTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -117,6 +183,7 @@ class ModelCheckTests(unittest.TestCase):
         cls.path = Path(cls.directory.name) / "model.asmbin"
         cls.base = {version: bytes(make_asmbin(version)) for version in (1, 2)}
         cls.untied = {version: bytes(make_untied(version)) for version in (1, 2)}
+        cls.base[4] = bytes(make_asmbin_v4())
         cls.size = len(cls.base[2])
         cls.off_tok = get(cls.base[2], *HDR["off_tokenizer"])
         cls.tok_room = cls.size - cls.off_tok
@@ -258,8 +325,41 @@ class ModelCheckTests(unittest.TestCase):
         result = self.run_model(data)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_valid_v4_file_loads(self):
+        result = self.run_model(self.base[4])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_v3_is_rejected(self):
+        data = bytearray(self.base[2])
+        self.header("version", 3)(data)
+        result = self.run_model(data)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stderr.decode(), MSG_LOAD)
+
+    def test_q4_flags_rejected_on_v2(self):
+        self.refused(MSG_Q4FLAG, self.header("flags", 1 | 2 | 4 | 8))
+
+    def test_v4_without_q4_flags_rejected(self):
+        def edit(data):
+            self.header("flags", 1 | 2 | 4)(data)
+        self.refused(MSG_Q4, edit, version=4)
+
+    def test_v4_bad_mask_rejected(self):
+        # model_init rejects a broken q|k|v group before model_check, as -3
+        def edit(data):
+            self.header("q4_mask", 0x01)(data)   # q without k,v
+        self.refused(MSG_LOAD, edit, version=4)
+
+    def test_untied_q4_embed_rejected(self):
+        result = self.run_model(make_untied_q4_embed())
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stderr.decode(), MSG_Q4EMBED)
+        self.assertEqual(result.stdout, b"")
+
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
         BINARY = Path(sys.argv.pop(1))
     unittest.main()
+

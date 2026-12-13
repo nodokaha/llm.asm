@@ -22,9 +22,11 @@ extern pml4_table
 extern gdt64_ptr
 extern idt64_ptr
 extern enable_avx_fpu
+extern cpu_pm_init_core
 extern pit_delay_us
 extern timer_ns
-extern matmul_q8_0_range
+extern matmul_q8_0_range_any
+extern q8b_n
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
@@ -33,11 +35,46 @@ extern gqa_attn_range
 extern deltanet_heads_range
 %endif
 
+; TP_CHUNKS (rbx = n_threads, tp_M set): tp_chunk = ceil(M / (4 n)) (a
+; multiple of 4 rows with FAST_Q8=0), tp_next = 0. Clobbers rax, rcx, rdx.
+%macro TP_CHUNKS 0
+    mov     rax, [rel tp_M]
+    lea     rcx, [rbx*4]
+    add     rax, rcx
+    dec     rax
+    xor     edx, edx
+    div     rcx
+    ; matmul jobs (tp_K = K > 0): at most TP_CHUNK_BYTES of weights per chunk,
+    ; so a chunk stays in L2 while the batched kernel walks its token tiles
+    mov     rcx, [rel tp_K]
+    test    rcx, rcx
+    jle     %%nocap
+    push    rax
+    mov     eax, TP_CHUNK_BYTES
+    xor     edx, edx
+    div     rcx                         ; rows of K bytes in TP_CHUNK_BYTES
+    mov     rcx, rax
+    pop     rax
+    cmp     rax, rcx
+    cmova   rax, rcx
+%%nocap:
+%if FAST_Q8 == 0
+    add     rax, 3
+    and     rax, -4
+%endif
+    mov     ecx, 1
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     [rel tp_chunk], rax
+    mov     qword [rel tp_next], 0
+%endmacro
+
 section .text
 
 global smp_init
 global tp_shutdown
 global tp_matmul_q8_0
+global tp_on_all_cores
 %if FAST_Q8
 global tp_gqa_attn
 %endif
@@ -551,6 +588,7 @@ ap_entry64:
 
     ; Enable SSE / AVX / AVX2 / FMA / MXCSR identically to BSP!
     call    enable_avx_fpu
+    call    cpu_pm_init_core            ; apply /turbo policy if already requested
 
     ; Record own APIC ID in ap_started[] and announce online
     mov     rax, [rel g_smp_apic_base]
@@ -579,54 +617,25 @@ ap_entry64:
     cmp     r12, r8
     jae     .job_done
 
-    ; Deterministic balanced row/head slice [r0, r1) for tid = r12
+    ; Per-core callback (turbo/HWP): every participating worker runs it
+    cmp     qword [rel tp_K], -1
+    je      .run_core_fn
+
+    ; Dynamic chunks [r0, r1) from the shared tp_next counter (see Phase 1
+    ; threads.asm): a slowed-down core takes fewer chunks
+.grab:
+    mov     r14, [rel tp_chunk]
+    lock xadd [rel tp_next], r14        ; r0
     mov     rcx, [rel tp_M]
-%if FAST_Q8
-    lea     r9, [r8 - 1]                ; N - 1
-    mov     rax, rcx
-    imul    rax, r12
-    add     rax, r9
-    xor     edx, edx
-    div     r8
-    mov     r14, rax                    ; r0
-
-    lea     rax, [r12 + 1]
-    cmp     rax, r8
-    je      .last_slice
-    imul    rax, rcx
-    add     rax, r9
-    xor     edx, edx
-    div     r8
-    mov     r15, rax                    ; r1
-    jmp     .run_slice
-%else
-    mov     r9, rcx
-    shr     r9, 2                       ; blocks4 = M / 4
-
-    mov     rax, r9
-    imul    rax, r12
-    xor     edx, edx
-    div     r8
-    shl     rax, 2
-    mov     r14, rax                    ; r0
-
-    lea     rax, [r12 + 1]
-    cmp     rax, r8
-    je      .last_slice
-    imul    rax, r9
-    xor     edx, edx
-    div     r8
-    shl     rax, 2
-    mov     r15, rax                    ; r1
-    jmp     .run_slice
-%endif
-.last_slice:
-    mov     r15, rcx                    ; r1 = M
+    cmp     r14, rcx
+    jae     .job_done
+    mov     r15, r14
+    add     r15, [rel tp_chunk]
+    cmp     r15, rcx
+    jbe     .run_slice
+    mov     r15, rcx                    ; r1 = min(r0 + chunk, M)
 
 .run_slice:
-    cmp     r15, r14
-    jle     .job_done
-
     mov     rdi, [rel tp_W]
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
@@ -641,22 +650,24 @@ ap_entry64:
 %endif
     mov     r8,  r14                    ; r0
     mov     r9,  r15                    ; r1
-    call    matmul_q8_0_range
+    call    matmul_q8_0_range_any
+    jmp     .grab
+.run_core_fn:                           ; tp_on_all_cores: fn() once per core
+    call    qword [rel tp_W]
     jmp     .job_done
 %if FAST_Q8
 .run_attn:
     mov     rcx, r14                    ; h0
     mov     r8,  r15                    ; h1
     call    gqa_attn_range
-%ifdef QWEN35
-    jmp     .job_done
-%endif
+    jmp     .grab
 %endif
 %ifdef QWEN35
 .run_dn:                                ; K == 1: Gated-DeltaNet head job
     mov     rdi, r14                    ; h0
     mov     rsi, r15                    ; h1
     call    deltanet_heads_range
+    jmp     .grab
 %endif
 
 .job_done:
@@ -689,6 +700,8 @@ tp_shutdown:
 ; ----------------------------------------------------------------------------
 tp_matmul_q8_0:
 %if FAST_Q8
+    cmp     qword [rel q8b_n], 0     ; batched: activations already quantized
+    jne     .quant_done
     ; Quantize input vector x[0..K-1] to Q8_0 ONCE before waking AP cores
     push    rdi
     push    rsi
@@ -703,6 +716,7 @@ tp_matmul_q8_0:
     pop     rdx
     pop     rsi
     pop     rdi
+.quant_done:
 %endif
     mov     rax, [rel tp_n_threads]
     cmp     rax, 1
@@ -718,6 +732,7 @@ tp_matmul_q8_0:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     [rel tp_K], r8
+    TP_CHUNKS
 
     ; Full memory barrier + broadcast new generation to all spinning APs
     mov     r12d, 1
@@ -725,20 +740,16 @@ tp_matmul_q8_0:
     inc     r12d                        ; r12d = new_gen
 
 .run_bsp_slice:
-    ; Run BSP's own slice (tid = 0)
-    mov     rax, [rel tp_M]
-%if FAST_Q8
-    lea     rax, [rax + rbx - 1]
-    xor     edx, edx
-    div     rbx                         ; r1 for tid = 0: ceil(M / N)
-%else
-    shr     rax, 2                      ; blocks4
-    xor     edx, edx
-    div     rbx
-    shl     rax, 2                      ; r1 for tid = 0
-%endif
-    test    rax, rax
-    jz      .wait_workers
+    ; the BSP takes chunks like the APs (tid 0)
+    mov     r8, [rel tp_chunk]
+    lock xadd [rel tp_next], r8         ; r0
+    mov     r9, [rel tp_M]
+    cmp     r8, r9
+    jae     .wait_workers
+    mov     rax, r8
+    add     rax, [rel tp_chunk]
+    cmp     rax, r9
+    cmovb   r9, rax                     ; r1 = min(r0 + chunk, M)
 
     mov     rdi, [rel tp_W]
     mov     rsi, [rel tp_x]
@@ -752,24 +763,21 @@ tp_matmul_q8_0:
     cmp     rcx, 1
     je      .bsp_dn
 %endif
-    xor     r8d, r8d                    ; r0 = 0
-    mov     r9,  rax                    ; r1
-    call    matmul_q8_0_range
-    jmp     .wait_workers
+    call    matmul_q8_0_range_any
+    jmp     .run_bsp_slice
 %if FAST_Q8
 .bsp_attn:
-    xor     ecx, ecx                    ; h0 = 0
-    mov     r8,  rax                    ; h1
+    mov     rcx, r8                     ; h0
+    mov     r8,  r9                     ; h1
     call    gqa_attn_range
-%ifdef QWEN35
-    jmp     .wait_workers
-%endif
+    jmp     .run_bsp_slice
 %endif
 %ifdef QWEN35
 .bsp_dn:
-    xor     edi, edi                    ; h0 = 0
-    mov     rsi, rax                    ; h1
+    mov     rdi, r8                     ; h0
+    mov     rsi, r9                     ; h1
     call    deltanet_heads_range
+    jmp     .run_bsp_slice
 %endif
 
 .wait_workers:
@@ -801,11 +809,11 @@ tp_matmul_q8_0:
     mov     r9,  rcx                    ; r1 = M
     mov     rcx, r8                     ; K
     xor     r8d, r8d                    ; r0 = 0
-    jmp     matmul_q8_0_range
+    jmp     matmul_q8_0_range_any
 
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
-; void tp_gqa_attn(uint64 layer_kv_base, uint64 pos, uint64 scale_gqa_packed,
+; void tp_gqa_attn(uint64 layer_off, uint64 pos, uint64 scale_gqa_packed,
 ;                  uint64 n_heads)
 ; Dispatches GQA attention across SMP AP cores (tp_K = 0 signals attn job).
 ; ----------------------------------------------------------------------------
@@ -824,6 +832,7 @@ tp_gqa_attn:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     qword [rel tp_K], 0
+    TP_CHUNKS
 
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
@@ -850,6 +859,7 @@ tp_deltanet:
     mov     rbx, rax
     mov     [rel tp_M], rdi
     mov     qword [rel tp_K], 1
+    TP_CHUNKS
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
     inc     r12d
@@ -859,6 +869,59 @@ tp_deltanet:
     xor     edi, edi                    ; h0 = 0
     jmp     deltanet_heads_range
 %endif
+
+; ----------------------------------------------------------------------------
+; void tp_on_all_cores(void (*fn)(void) in rdi)
+; Run fn on the BSP and every worker that participates in the thread pool.
+; Used to apply a turbo/HWP policy per core. fn must be #GP-safe and must
+; not re-enter the thread pool. If SMP is not up, fn runs only on the caller.
+; ----------------------------------------------------------------------------
+tp_on_all_cores:
+    test    rdi, rdi
+    jz      .ret
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .just_me
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax                    ; n_threads
+    mov     [rel tp_W], rdi
+    mov     qword [rel tp_K], -1
+    mov     qword [rel tp_M], 1         ; non-zero so slice math is harmless
+
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d                        ; new_gen
+
+    call    qword [rel tp_W]
+
+    lea     rdi, [rel tp_done_arr]
+    mov     rcx, 1
+.wait:
+    cmp     rcx, rbx
+    jae     .done
+    mov     rdx, rcx
+    shl     rdx, 6
+.spin:
+    cmp     dword [rdi + rdx], r12d
+    je      .next
+    pause
+    jmp     .spin
+.next:
+    inc     rcx
+    jmp     .wait
+.done:
+    lfence
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+.ret:
+    ret
+
+.just_me:
+    jmp     rdi
 
 ; ============================================================================
 ; Position-Independent 16-bit -> 32-bit -> 64-bit AP Trampoline (copied to 0x8000)
@@ -963,6 +1026,10 @@ tp_x:              resq 1
 tp_out:            resq 1
 tp_M:              resq 1
 tp_K:              resq 1
+tp_chunk:          resq 1
+
+alignb 64
+tp_next:           resq 1             ; next unclaimed row / item (own cache line)
 
 alignb 64
 tp_done_arr:       resb OS_MAX_CPUS * 64

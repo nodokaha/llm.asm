@@ -10,6 +10,7 @@
 %define SYS_fstat           5
 %define SYS_mmap            9
 %define SYS_munmap          11
+%define SYS_madvise         28
 %define SYS_sched_yield     24
 %define SYS_clone           56
 %define SYS_exit            60
@@ -28,6 +29,7 @@
 %define PROT_RW             3           ; PROT_READ | PROT_WRITE
 %define MAP_PRIVATE         2
 %define MAP_PRIV_ANON       0x22        ; MAP_PRIVATE | MAP_ANONYMOUS
+%define MADV_DONTNEED       4
 %define CLOCK_MONOTONIC     1
 
 ; CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
@@ -51,10 +53,18 @@
 %else
 %define ASMBIN_VERSION      1
 %define ASMBIN_VERSION_V2   2
+%define ASMBIN_VERSION_V3   3           ; reserved for Qwen3.5; rejected by the Qwen3 kernel
+%define ASMBIN_VERSION_V4   4           ; v2 + Q4_0 / Q4_K or Q1_0 tensors
 %endif
 %define HDR_FLAG_TIED_EMB   1
 %define HDR_FLAG_QK_NORM    2
 %define HDR_FLAG_FP16_SCALES 4
+%ifndef QWEN35
+%define HDR_FLAG_Q4_LAYERS  8           ; v4: the 7 per-layer projections are Q4_0 / Q4_K
+%define HDR_FLAG_Q4_EMBED   16          ; v4: tied embedding / LM head is Q4_0
+%define HDR_FLAG_Q4K        32          ; v4: the Q4 layer projections use the Q4_K layout
+%define HDR_FLAG_Q1         64          ; v4: all matrices use packed native Q1_0
+%endif
 
 %define HDR_MAGIC           0
 %define HDR_VERSION         4
@@ -78,12 +88,32 @@
 %define HDR_LAYER_STRIDE    88
 %define HDR_OFF_FINAL_NORM  96
 %define HDR_FILE_SIZE       104
-; Offset 112 (v1/v2): u64 offset of an untied Q8_0 lm_head [vocab, dim], same
-; row layout as the embedding; 0 when the LM head is tied to embed_tokens
-; (HDR_FLAG_TIED_EMB). Offset 120 is reserved for Q4 (.asmbin v4); v3 is
+; Offset 112 (v1/v2/v4): u64 offset of an untied lm_head [vocab, dim], same row
+; layout as the embedding (Q8_0 or Q1_0); 0 when the LM head is tied to embed_tokens
+; (HDR_FLAG_TIED_EMB). Offset 120 is HDR_Q4_MASK (.asmbin v4); v3 is
 ; reserved for Qwen3.5.
 %define HDR_OFF_LM_HEAD     112
+%ifndef QWEN35
+%define HDR_Q4_MASK         120         ; v4 u32: bit i = projection i (q,k,v,o,gate,up,down)
+                                        ; is Q4_0 / Q4_K; 0 = all seven (if HDR_FLAG_Q4_LAYERS)
+                                        ; must be 0 for Q1_0
+                                        ; bytes 124..127 reserved
+%endif
 %define ASMBIN_HEADER_BYTES 128
+
+%ifdef Q1_CPU
+%define WTYPE_Q1_0          3
+%define Q1_BLOCK_SHIFT      7
+%define Q1_BLOCK_WEIGHTS    (1 << Q1_BLOCK_SHIFT)
+%define Q1_BLOCK_BYTES      (2 + Q1_BLOCK_WEIGHTS / 8)
+
+; Replace K (multiple of 128) in a register with its packed row size.
+%macro Q1_ROW_BYTES 1
+    shr     %1, Q1_BLOCK_SHIFT
+    imul    %1, Q1_BLOCK_BYTES
+%endmacro
+%endif
+
 %ifdef QWEN35
 %define ASMBIN_V3_HEADER_BYTES 256
 ; 112..127 reserved. v3 extension:
@@ -98,6 +128,7 @@
 %define HDR_FLAGS2          168         ; u32, see HDR_FLAG2_*
 %define HDR_FLAG2_ATTN_OUT_GATE 1       ; full-attn q_proj also carries a sigmoid output gate
 %define HDR_FLAG2_NORMS_1PW_BAKED 2     ; exporter already stored (1+w) for zero-centered norms
+%define HDR_FLAG2_EXT_QUANT 4           ; DESC_QTYPES gives the weight type of slots 2..5 (else it is 0)
 ; 172 reserved. Chat-template token ids / sampling limit (all 0 for Qwen3 files -> asm falls back to TOK_* below):
 %define HDR_TOK_ENDOFTEXT   176
 %define HDR_TOK_IM_START    180
@@ -114,8 +145,10 @@
 
 %ifdef QWEN35
 ; --- Per-layer descriptor table (HDR_OFF_LAYER_TABLE, n_layers entries) ---
-%define DESC_STRIDE         136         ; u32 type, u32 reserved, 16 x u64 absolute file offsets
+%define DESC_STRIDE         136         ; u32 type, u32 qtypes, 16 x u64 absolute file offsets
 %define DESC_TYPE           0
+%define DESC_QTYPES         4           ; 2 bits per slot i at bit 2i (slots 2..5): 0 Q8_0, 1 Q4_0
+                                        ; (the matmul_set_wq4 type); 0 unless HDR_FLAG2_EXT_QUANT
 %define DESC_OFFS           8
 %define LAYER_TYPE_FULL_ATTN 0          ; Qwen3 full attention (only type the kernel runs)
 %define LAYER_TYPE_LINEAR_ATTN 1        ; Qwen3.5 gated DeltaNet
@@ -156,11 +189,16 @@
 %define TOK_THINK_END       151668
 %define TOK_USER            872
 %define TOK_ASSISTANT       77091
+%define TOK_SYSTEM          8948        ; "system" (Qwen3 chat role)
 %define TOK_NL              198
 %define TOK_NL2             271
 
 ; --- Model shape limits (model_check in transformer.asm) ---
-%define MODEL_MAX_K         16384       ; = Q8_MAX_K in matmul.asm (q8_xq size)
+%ifdef QWEN35
+%define MODEL_MAX_K         32768       ; Qwen3.8-27B down_proj rows are 17408 wide
+%else
+%define MODEL_MAX_K         16384
+%endif                                  ; = Q8_MAX_K in matmul.asm (q8_xq size)
 %define MODEL_MAX_LAYERS    255         ; sanity bound; Qwen3-32B has 64
 %define MODEL_HT_MASK       0x7FFFF     ; 2^19 - 1 (HT_SHIFT)
 %define TOK_HEADER_BYTES    64          ; tokenizer section header
@@ -172,8 +210,13 @@
 %define WORKER_STACK_SIZE   65536
 %define MAX_PROMPT_TOKENS   8192
 %define MAX_GEN_TOKENS      8192
+; BPE starts with one token per byte: a piece of text longer than the room for
+; its tokens is merged in a buffer of its own (tokenizer.asm), of at most this
+; many slots: the longest argument Linux passes (MAX_ARG_STRLEN, 128 KiB)
+%define TOK_WORK_SLOTS      131072
+%define TOK_TOO_LONG        -1          ; tok_encode_bpe: the tokens do not fit
 
-; --- Runtime Context Struct (g_ctx, 256 bytes in .bss) ---
+; --- Runtime Context Struct (g_ctx, CTX_SIZE bytes in .bss) ---
 %define CTX_MMAP_BASE       0
 %define CTX_MMAP_SIZE       8
 %define CTX_ARENA_BASE      16
@@ -226,26 +269,26 @@
 %define CTX_BUF_INV_FREQ    304
 %define CTX_BUF_COS         312
 %define CTX_BUF_SIN         320
-%define CTX_BUF_K_CACHE     328
-%define CTX_BUF_V_CACHE     336
+%define CTX_KV_TABLE        328         ; ptr: uint64[max_blocks] block table (logical -> physical)
+%define CTX_KV_NBLK         336         ; uint64: blocks currently mapped in the table (NOT relocated)
 %define CTX_BUF_PROMPT      344
 %define CTX_BUF_GEN         352
 %define CTX_BUF_PROBS       360
 %define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
 %define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
-%define CTX_LMHEAD_PTR      376         ; Q8_0 [vocab, dim] logits weights (embed if tied)
+%define CTX_LMHEAD_PTR      376         ; [vocab, dim] logits weights (embed if tied)
 %ifdef QWEN35
 ; --- Qwen3.5 additions (relocated arena pointers first, 4 entries) ---
 %define CTX_BUF_DN_STATE    384         ; DeltaNet S [n_lin][H][128][128] f32 (zeroed at pos 0)
 %define CTX_BUF_DN_CONV     392         ; conv state [n_lin][3][conv_dim] f32 (adjacent to DN_STATE, zeroed with it)
-%define CTX_BUF_MISC        400         ; 1 KiB scratch: +0 a[H], +128 b[H], +512 delta[128]
+%define CTX_BUF_MISC        400         ; 1 KiB scratch: +0 a[Hv], +256 b[Hv]
 %define CTX_BUF_ONES        408         ; conv_dim x 1.0f (silu(x) = silu_mul(x, ones))
 %define CTX_N_RELOC2        4
 %define CTX_N_FULL          416         ; number of full-attention layers (KV cache layers)
 %define CTX_N_LIN           424         ; number of DeltaNet layers
 %define CTX_ROT_DIM         432
 %define CTX_FLAGS2          440
-%define CTX_LIN_HEADS       448         ; Hk == Hv
+%define CTX_LIN_HEADS       448         ; Hv (a multiple of Hk)
 %define CTX_LIN_DIM         456         ; Dk == Dv == 128 (asserted)
 %define CTX_CONV_DIM        464         ; 2*Hk*Dk + Hv*Dv
 %define CTX_VAL_DIM         472         ; Hv*Dv
@@ -262,7 +305,76 @@
 %define CTX_TOK_NL          560
 %define CTX_TOK_NL2         568
 %define CTX_TPL_THINK_NL    576         ; 1: think=1 appends "<think>\n" (Qwen3.5 template); 0: nothing (Qwen3)
+; Paged KV-cache geometry (see KV_BLOCK_* below)
+%define CTX_KV_MAX_BLOCKS   584         ; uint64: ceil(max_seq / KV_BLOCK_TOKENS)
+%define CTX_KV_LAYER_BYTES  592         ; uint64: stride between layers inside one K (or V) half
+%define CTX_KV_HEAD_BYTES   600         ; uint64: stride between kv heads (Linux: a whole context of positions)
+%define CTX_KV_V_OFF        608         ; uint64: offset of the V half from a block's K
+%define CTX_KV_BLOCK_BYTES  616         ; uint64: total bytes per block (K half + V half)
+%define CTX_KEY_DIM         624         ; Hk*Dk: q and k region size in the DeltaNet projection
 %define CTX_SIZE            640
 %else
-%define CTX_SIZE            384
+; Q4_0 / Q4_K (v4): row_stride(K) = (K >> q4) + (K >> scale_shift), q4 = 1 for Q4, 0 for Q8_0
+%define CTX_Q4_LAYERS       384         ; uint32: Q4C_* mask of the Q4 projection groups
+%define Q4C_QKV             1           ;   fused q|k|v
+%define Q4C_O               2           ;   o_proj
+%define Q4C_GU              4           ;   fused gate|up
+%define Q4C_DOWN            8           ;   down_proj
+%define Q4C_ALL             15
+%define CTX_Q4_EMBED        388         ; uint32: 1 = tied embedding / LM head is Q4_0
+%define CTX_Q4_TYPE         392         ; uint32: weight type of the Q4 projections (1 Q4_0, 2 Q4_K)
+%define CTX_Q1_TYPE         396         ; uint32: WTYPE_Q1_0 for every matrix, else 0
+; Batched-prefill activation buffers (PREFILL_BATCH_MAX tokens each)
+%define CTX_BB_X            400         ; [B][dim]           residual stream
+%define CTX_BB_XB           408         ; [B][dim]           normed input / matmul out
+%define CTX_BB_QKV          416         ; [B][q+2kv]         fused Q|K|V
+%define CTX_BB_ATT          424         ; [B][q_dim]         attention output
+%define CTX_BB_GU           432         ; [B][2*hidden]      fused gate|up
+%define CTX_BB_COS          440         ; [B][head_dim/2]    RoPE cos per position
+%define CTX_BB_SIN          448         ; [B][head_dim/2]    RoPE sin per position
+; Paged KV-cache geometry (see KV_BLOCK_* below)
+%define CTX_KV_MAX_BLOCKS   456         ; uint64: ceil(max_seq / KV_BLOCK_TOKENS)
+%define CTX_KV_LAYER_BYTES  464         ; uint64: stride between layers inside one K (or V) half
+%define CTX_KV_HEAD_BYTES   472         ; uint64: stride between kv heads (Linux: a whole context of positions)
+%define CTX_KV_V_OFF        480         ; uint64: offset of the V half from a block's K
+%define CTX_KV_BLOCK_BYTES  488         ; uint64: total bytes per block (K half + V half)
+%define CTX_SIZE            496
 %endif
+
+; --- Batched prefill ---
+%define TP_CHUNK_BYTES      262144      ; max weight bytes of one pool chunk (L2-resident)
+%define PREFILL_BATCH_MAX   32          ; max tokens per transformer_forward_batch
+%define PREFILL_MAX_K       MODEL_MAX_K ; max matmul K of the batched path: any model that loads
+; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
+%define Q8B_XQ_STRIDE       (PREFILL_MAX_K + 64)
+%define Q8B_XS_STRIDE       ((PREFILL_MAX_K / 32) * 4 + 64)
+
+; --- Paged KV-cache ---
+; The KV-cache is split into fixed-size blocks of KV_BLOCK_TOKENS positions.
+; Each context owns a block table (CTX_KV_TABLE) mapping logical block
+; (pos >> KV_BLOCK_SHIFT) to a physical block taken from one global pool, so
+; memory grows with the conversation instead of being reserved for max_seq.
+; Block layout (head-major inside the block, so a head's tokens stay contiguous):
+;   (Qwen3.5: only the full-attention layers have a KV-cache, so 'layer' is
+;   the full-attention ordinal and a block holds CTX_N_FULL layers.)
+;   K half: [layer][kv_head][pos & KV_BLOCK_MASK][head_dim] f32
+;   V half: same, starting at CTX_KV_V_OFF
+; That is the bare-metal pool, where sessions share physical memory. Linux
+; has one context and virtual memory: there the whole context is one mapping,
+; [K|V][layer][kv_head][pos][head_dim], and block i points at position
+; i * KV_BLOCK_TOKENS of the first strip, so the same offsets (CTX_KV_LAYER_BYTES,
+; CTX_KV_HEAD_BYTES, CTX_KV_V_OFF) reach every strip and a head's positions are
+; contiguous over the whole context. Pages are backed on first write, so
+; memory still grows with the conversation (see kv_reserve).
+%define KV_BLOCK_SHIFT      5
+%define KV_BLOCK_TOKENS     (1 << KV_BLOCK_SHIFT)
+%define KV_BLOCK_MASK       (KV_BLOCK_TOKENS - 1)
+; Attention walks one head's rows block by block; in the pool the hardware
+; prefetchers lose the stream at every block boundary, so it prefetches the
+; row KV_PF_ROWS positions ahead itself, through the block table.
+%define KV_PF_ROWS          16
+
+; --- Context shift (shared/ctxshift.asm) ---
+%define CS_KEEP             4           ; leading tokens that always stay (attention sink)
+%define CS_TURN_CAP         2048        ; turns remembered
+%define CS_STATE_SIZE       (8 + CS_TURN_CAP * 8) ; g_cs_n + g_cs_starts (per-session copy)

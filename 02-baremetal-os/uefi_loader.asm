@@ -824,6 +824,37 @@ validate_header:
     cmp     eax, ASMBIN_VERSION
     je      .ver_ok
     cmp     eax, ASMBIN_VERSION_V2
+    je      .ver_ok
+    cmp     eax, ASMBIN_VERSION_V4
+    jne     .bad
+    ; V4 Q4 models use fp16 scales. Packed Q1 is only supported by Phase 1.
+    mov     edx, [rbx + HDR_FLAGS]
+    test    edx, HDR_FLAG_FP16_SCALES
+    jz      .bad
+    test    edx, HDR_FLAG_Q1
+    jnz     .bad
+    mov     ecx, [rbx + HDR_Q4_MASK]
+    test    ecx, ~0x7F
+    jnz     .bad
+    test    edx, HDR_FLAG_Q4_LAYERS
+    jnz     .v4_layers
+    test    ecx, ecx
+    jnz     .bad
+    test    edx, HDR_FLAG_Q4_EMBED
+    jz      .bad
+    jmp     .ver_ok
+.v4_layers:
+    ; QKV and gate/up use fused matmuls. Either quantize the group or none.
+    ; A zero mask with Q4_LAYERS set means all seven projections use Q4.
+    mov     eax, ecx
+    and     eax, 7
+    jz      .v4_gate_up
+    cmp     eax, 7
+    jne     .bad
+.v4_gate_up:
+    and     ecx, 0x30
+    jz      .ver_ok
+    cmp     ecx, 0x30
     jne     .bad
 .ver_ok:
     ; Header file_size must equal the concatenated chunks (catches a missing

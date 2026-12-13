@@ -31,6 +31,7 @@ extern console_write_cstr
 extern console_write_hex64
 extern console_write_dec
 extern console_readline
+extern console_readline_checked
 extern pic_remap_and_mask
 extern timer_init
 extern timer_ns
@@ -196,10 +197,12 @@ kernel_main:
     call    fb_console_set_fg
 
     lea     rdi, [rel line_buf]
-    mov     esi, LINE_BUF_SIZE
-    call    console_readline
+    mov     esi, SHELL_LINE_BUF_SIZE
+    call    console_readline_checked
     cmp     rax, -1
     je      .do_shutdown
+    cmp     rax, CONSOLE_LINE_TOO_LONG
+    je      .line_too_long
     test    rax, rax
     jz      .shell_loop
 
@@ -236,7 +239,7 @@ kernel_main:
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_mouse]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_run_mouse
 
@@ -248,7 +251,7 @@ kernel_main:
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_hang]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_run_hang
 
@@ -272,55 +275,55 @@ kernel_main:
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_sand]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_run_sand
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_snake]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_run_snake
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_arkanoid]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_run_arkanoid
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_mandelbrot]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_run_mandelbrot
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_eval160]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_eval160
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_r160_sand]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_r160_sand
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_r160_snake]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_r160_snake
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_r160_ark]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_r160_ark
 
     lea     rdi, [rel line_buf]
     lea     rsi, [rel cmd_str_r160_mand]
-    call    str_startswith
+    call    str_command
     test    eax, eax
     jnz     .do_r160_mand
 
@@ -490,6 +493,11 @@ kernel_main:
 
 .do_asm_mode:
     call    cmd_live_asm
+    jmp     .shell_loop
+
+.line_too_long:
+    lea     rdi, [rel msg_line_too_long]
+    call    console_write_cstr
     jmp     .shell_loop
 
 .do_shutdown:
@@ -1086,6 +1094,21 @@ str_startswith:
     xor     eax, eax
     ret
 
+
+; A shell command with optional arguments ends at NUL or a space.
+; Keep str_startswith for boot options that include an argument prefix.
+str_command:
+    call    str_startswith
+    test    eax, eax
+    jz      .done
+    cmp     byte [rdi], 0
+    je      .done
+    cmp     byte [rdi], ' '
+    je      .done
+    xor     eax, eax
+.done:
+    ret
+
 ; uint64 parse_opt_u64(const char *s in rdi) -> 0 if none/empty
 parse_opt_u64:
     xor     eax, eax
@@ -1224,6 +1247,7 @@ msg_tsc:            db " (1kHz)  TSC=", 0
 msg_mhz_nl:         db " MHz", 10, "[boot] Type 'help' or 'selftest'.", 10, 0
 
 msg_prompt:         db "zero-app> ", 0
+msg_line_too_long:  db "Command line too long.", 10, 0
 msg_unknown_cmd:    db "Unknown command. Type 'help'.", 10, 0
 msg_help:
     db "Commands:", 10
@@ -1333,6 +1357,6 @@ g_last_res:         resb SBR_SIZE
 g_autorun_timeout:  resq 1
 g_autorun_mode:     resd 1
 g_auto_shutdown:    resd 1
-line_buf:           resb LINE_BUF_SIZE
+line_buf:           resb SHELL_LINE_BUF_SIZE
 hud_buf:            resb 256
 asm_src_buf:        resb ASM_SRC_MAX

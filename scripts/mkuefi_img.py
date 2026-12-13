@@ -14,6 +14,9 @@ Layout written to the volume:
 The model is never copied to temporary chunk files: chunks are streamed from
 the source .asmbin straight into their clusters. All-zero 1 MiB blocks are
 skipped, so the image stays sparse where the source is sparse.
+The completed image atomically replaces --out, which must be a regular file
+path distinct from all inputs. An existing image must be writable and keeps
+its owner, group and access bits when replaced.
 
 Usage:
     mkuefi_img.py --loader BOOTX64.EFI --kernel asm-llm-os.elf64 \\
@@ -22,8 +25,11 @@ Usage:
 import argparse
 import math
 import os
+import stat
 import struct
 import sys
+
+from atomic_output import atomic_output
 
 SECTOR = 512
 PART_LBA = 2048                  # 1 MiB aligned partition start
@@ -96,6 +102,17 @@ def main():
                           size=os.path.getsize(args.loader))]
     llm.children = [Node("KERNEL.ELF", False, src=args.kernel,
                          size=os.path.getsize(args.kernel))]
+    try:
+        destination = os.lstat(args.out)
+    except FileNotFoundError:
+        destination = None
+    else:
+        if not stat.S_ISREG(destination.st_mode):
+            sys.exit(f"{args.out}: image destination must be a regular file")
+        if any(os.path.samefile(args.out, src) for src in (args.loader, args.kernel, args.model)):
+            sys.exit(f"{args.out}: image destination must differ from all inputs")
+        if not (destination.st_mode & 0o222) or not os.access(args.out, os.W_OK):
+            sys.exit(f"{args.out}: image destination is not writable")
     if args.cmdline:
         cmd = args.cmdline.encode("ascii")
         if len(cmd) > 1023:
@@ -136,7 +153,7 @@ def main():
         return (PART_LBA + data_lba + (c - 2) * SPC) * SECTOR
 
     # ---- Write ------------------------------------------------------------
-    with open(args.out, "wb") as out:
+    with atomic_output(args.out, preserve=destination) as out:
         out.truncate(disk_sectors * SECTOR)
 
         # MBR: one partition, type 0xEF (EFI System)

@@ -52,6 +52,18 @@ class TrainingDataTests(unittest.TestCase):
                 result = self.train("--seq", str(seq), "--eval-every", str(evaluate))
                 self.assertEqual(result.returncode, expected, result.stderr)
 
+    def test_zero_window_rejected_before_startup_sampling(self):
+        self.data.write_bytes(b"ab" * 32)
+        for seq, batch in ((0, 1), (1, 0)):
+            with self.subTest(seq=seq, batch=batch):
+                result = self.train(
+                    "--seq", str(seq), "--batch", str(batch), "--eval-every", "0",
+                    "--sample-every", "1", "--sample-tokens", "0",
+                )
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn(b"--batch and --seq must be positive", result.stderr)
+                self.assertEqual(result.stdout, b"")
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):

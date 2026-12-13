@@ -211,7 +211,7 @@ fb_draw_cell:
 
     movzx   eax, bl
     sub     eax, 0x20
-    cmp     eax, 0x7E - 0x20
+    cmp     eax, 0xFF - 0x20
     jbe     .glyph_ok
     xor     eax, eax                    ; anything else draws as a space
 .glyph_ok:

@@ -23,8 +23,15 @@
 ;   * fp16 block scales are converted with integer SSE2 ops (no F16C); the
 ;     conversion is exact for every 16-bit input (checked against vcvtph2ps).
 ;
+; Q4_0 weights (.asmbin v4, layout in matmul.asm): matmul_set_wq4(1) makes
+; matmul_q8_0_range run matmul_q4_0_range. Its arithmetic is the AVX1 Q4_0
+; kernel's: an exact int32 sum per 32-weight block, then the same float
+; multiplies, adds and reduction order, so the results are bit-identical to the
+; AVX1 build. Q4_K is AVX2-only (model_init rejects it).
+;
 ; Functions (identical to matmul.asm):
 ;   matmul_set_fp16, quantize_x_q8_0, dequant_row_q8_0, matmul_q8_0_range,
+;   matmul_set_wq4, dequant_row_q4_0, matmul_q4_0_range,
 ;   dot_f32_avx2, saxpy_f32_avx2
 ; ============================================================================
 
@@ -56,8 +63,20 @@ global matmul_set_fp16
 global quantize_x_q8_0
 global dequant_row_q8_0
 global matmul_q8_0_range
+global matmul_set_wq4
+global dequant_row_q4_0
+global matmul_q4_0_range
+global q8_xw_ptr                        ; for unit tests (test_q4)
+global q8_xs_ptr
 global dot_f32_avx2
 global saxpy_f32_avx2
+; Batched-prefill interface of matmul.asm: no batched kernel here
+; (transformer.asm prefills per token when SSE2=1), so q8b_n stays 0.
+global matmul_q8_0_range_any
+global q8b_n
+
+matmul_q8_0_range_any:
+    jmp     matmul_q8_0_range
 
 ; ----------------------------------------------------------------------------
 ; H2F4 v, t1, t2
@@ -386,6 +405,8 @@ quantize_x_q8_0:
 ; rcx = K, r8 = r0, r9 = r1
 ; ----------------------------------------------------------------------------
 matmul_q8_0_range:
+    cmp     dword [rel g_wtype], 1
+    je      matmul_q4_0_range           ; Q4_0 weights (.asmbin v4)
     push    rbx
     push    rbp
     push    r12
@@ -528,6 +549,287 @@ align 16
     ret
 
 ; ----------------------------------------------------------------------------
+; void matmul_set_wq4(uint64 wtype)
+; rdi = 0 for Q8_0, 1 for Q4_0. Applies to the following matmul_q8_0_range
+; calls on every core.
+; ----------------------------------------------------------------------------
+matmul_set_wq4:
+    mov     [rel g_wtype], edi
+    ret
+
+; ----------------------------------------------------------------------------
+; Q4_0 group (64 weights, 32 bytes of codes): block A = the low nibbles of
+; bytes 0..31, block B = the high nibbles. In each 16-bit word of a 16-byte
+; load the low byte holds an even element and the high byte the next odd
+; element, which is the even / odd split of q8_xw.
+;
+; Q4W L, eA, oA, eB, oB : the 8 words of L -> int16 codes - 8 for the even and
+;   odd elements of blocks A and B. L is destroyed. Needs xmm15 = 0x000F words,
+;   xmm14 = 8 words.
+; ----------------------------------------------------------------------------
+%macro Q4W 5
+    movdqa  %2, %1
+    pand    %2, xmm15                   ; even A = bits 0..3
+    movdqa  %3, %1
+    psrlw   %3, 8
+    pand    %3, xmm15                   ; odd A  = bits 8..11
+    movdqa  %4, %1
+    psrlw   %4, 4
+    pand    %4, xmm15                   ; even B = bits 4..7
+    psrlw   %1, 12                      ; odd B  = bits 12..15
+    psubw   %2, xmm14
+    psubw   %3, xmm14
+    psubw   %4, xmm14
+    psubw   %1, xmm14
+    movdqa  %5, %1
+%endmacro
+
+; Q4G w, x, A, B : int32 lane sums of the two blocks of one group
+;   (4 lanes each; the lanes add up to the block's exact integer dot).
+;   w = packed address, x = q8_xw address of block A (block B at x + 64).
+;   Scratch: xmm4..xmm9.
+%macro Q4G 4
+    movdqu  xmm4, [%1]
+    Q4W     xmm4, xmm5, xmm6, xmm7, xmm8      ; elements 0..15
+    pmaddwd xmm5, [%2]
+    pmaddwd xmm6, [%2 + 16]
+    pmaddwd xmm7, [%2 + 64]
+    pmaddwd xmm8, [%2 + 80]
+    paddd   xmm5, xmm6
+    paddd   xmm7, xmm8
+    movdqa  %3, xmm5
+    movdqa  %4, xmm7
+    movdqu  xmm4, [%1 + 16]
+    Q4W     xmm4, xmm5, xmm6, xmm7, xmm8      ; elements 16..31
+    pmaddwd xmm5, [%2 + 32]
+    pmaddwd xmm6, [%2 + 48]
+    pmaddwd xmm7, [%2 + 96]
+    pmaddwd xmm8, [%2 + 112]
+    paddd   xmm5, xmm6
+    paddd   xmm7, xmm8
+    paddd   %3, xmm5
+    paddd   %4, xmm7
+%endmacro
+
+; HADD4D a, b, c, d, t : a = (sum a, sum b, sum c, sum d) of the int32 lanes.
+;   b, c, t are clobbered.
+%macro HADD4D 5
+    movdqa     %5, %1
+    punpckldq  %1, %2                   ; a0 b0 a1 b1
+    punpckhdq  %5, %2                   ; a2 b2 a3 b3
+    paddd      %1, %5
+    movdqa     %5, %3
+    punpckldq  %3, %4                   ; c0 d0 c1 d1
+    punpckhdq  %5, %4                   ; c2 d2 c3 d3
+    paddd      %3, %5
+    movdqa     %5, %1
+    punpcklqdq %1, %3
+    punpckhqdq %5, %3
+    paddd      %1, %5
+%endmacro
+
+; ----------------------------------------------------------------------------
+; void matmul_q4_0_range(const void *W, const float *x, float *out,
+;                        uint64 K, uint64 r0, uint64 r1)
+; Q4_0 weights x Q8_0 activations (q8_xw / q8_xs from quantize_x_q8_0).
+; Same sequence as the AVX1 kernel in matmul.asm, per row:
+;   T_b = exact integer dot of block b, s_b = fl(ws_b * xs_b)
+;   F[q] = F[q] + fl(T_b * s_b), b = 4g + q, for whole 128-weight steps
+;   t    = t + fl(T_b * s_b) for the K % 128 == 64 tail (two blocks, in order)
+;   out  = ((F0 + F1) + (F2 + F3)) + t
+; Per-row results do not depend on the row partitioning.
+; ----------------------------------------------------------------------------
+matmul_q4_0_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    mov     rsi, r9
+    sub     rsi, r8                     ; rows_left = r1 - r0
+    jle     .exit
+
+    lea     rdx, [rdx + r8 * 4]         ; out_ptr = out + r0 * 4
+    movdqa  xmm15, [rel q4_mask0fw]
+    movdqa  xmm14, [rel q4_eightw]
+    lea     r11, [rel q8_xw]
+    lea     rbp, [rel q8_xs]
+    mov     r15, rcx                    ; K
+    mov     r13, rcx
+    and     r13, -128                   ; K_128
+    mov     r14, rcx
+    shr     r14, 4
+    mov     rax, rcx
+    shr     rax, 1
+    add     r14, rax                    ; row_stride = K/2 + K/16
+    mov     rcx, rax                    ; rcx = K/2 (scales start inside a row)
+    mov     rax, r8
+    imul    rax, r14
+    add     rax, rdi                    ; w_cur = W + r0 * row_stride
+
+align 16
+.row:
+    lea     r12, [rax + r14]            ; w_next
+    lea     r8,  [rax + rcx]            ; s_cur (fp16)
+    xorps   xmm10, xmm10                ; F0..F3
+    xorps   xmm11, xmm11                ; t
+    xor     ebx, ebx                    ; weight index: 0, 128, ...
+    xor     r9d, r9d                    ; block index
+    xor     r10d, r10d                  ; packed offset: 0, 64, ...
+    test    r13, r13
+    jz      .tail
+
+align 16
+.blk4:
+    Q8_PREFETCH [r8 + r10]              ; ~one row ahead (stream continues)
+    lea     rdi, [rax + r10]
+    Q4G     rdi, r11 + rbx*2, xmm0, xmm1
+    Q4G     rdi + 32, r11 + rbx*2 + 128, xmm2, xmm3
+    HADD4D  xmm0, xmm1, xmm2, xmm3, xmm4
+    cvtdq2ps xmm0, xmm0                 ; T_4g .. T_4g+3
+    movq    xmm2, [r8 + r9*2]           ; 4 fp16 weight scales
+    pxor    xmm3, xmm3
+    punpcklwd xmm2, xmm3
+    H2F4    xmm2, xmm8, xmm9
+    mulps   xmm2, [rbp + r9*4]          ; s = ws * xs
+    mulps   xmm0, xmm2
+    addps   xmm10, xmm0
+    add     rbx, 128
+    add     r9, 4
+    add     r10, 64
+    cmp     rbx, r13
+    jb      .blk4
+
+.tail:                                  ; K % 128 == 64: its two blocks into t
+    cmp     rbx, r15
+    jae     .red
+    lea     rdi, [rax + r10]
+    Q4G     rdi, r11 + rbx*2, xmm0, xmm1
+    pxor    xmm2, xmm2
+    pxor    xmm3, xmm3
+    HADD4D  xmm0, xmm1, xmm2, xmm3, xmm4
+    cvtdq2ps xmm0, xmm0                 ; T_b, T_b+1, 0, 0
+    movd    xmm2, [r8 + r9*2]           ; 2 fp16 weight scales
+    pxor    xmm3, xmm3
+    punpcklwd xmm2, xmm3
+    H2F4    xmm2, xmm8, xmm9
+    movq    xmm3, [rbp + r9*4]
+    mulps   xmm2, xmm3                  ; s = ws * xs
+    mulps   xmm0, xmm2
+    addss   xmm11, xmm0                 ; t += block b
+    shufps  xmm0, xmm0, 0x55
+    addss   xmm11, xmm0                 ; t += block b + 1
+    add     rbx, 64
+    add     r9, 2
+    add     r10, 32
+    jmp     .tail
+
+.red:
+    HSUM4   xmm10, xmm0                 ; (F0 + F1) + (F2 + F3)
+    addss   xmm10, xmm11                ; + t
+    movss   [rdx], xmm10
+    add     rdx, 4
+    mov     rax, r12
+    dec     rsi
+    jnz     .row
+
+.exit:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Q4DQ16 c, s, off : 16 signed int8 codes in c -> 16 floats * s at [rsi + off]
+;   c is destroyed. Scratch: xmm4..xmm6.
+%macro Q4DQ16 3
+    movdqa    xmm4, %1
+    punpcklbw xmm4, xmm4
+    psraw     xmm4, 8                   ; elements 0..7 as int16
+    punpckhbw %1, %1
+    psraw     %1, 8                     ; elements 8..15
+    movdqa    xmm5, xmm4
+    punpcklwd xmm5, xmm5
+    psrad     xmm5, 16
+    punpckhwd xmm4, xmm4
+    psrad     xmm4, 16
+    movdqa    xmm6, %1
+    punpcklwd xmm6, xmm6
+    psrad     xmm6, 16
+    punpckhwd %1, %1
+    psrad     %1, 16
+    cvtdq2ps  xmm5, xmm5
+    cvtdq2ps  xmm4, xmm4
+    cvtdq2ps  xmm6, xmm6
+    cvtdq2ps  %1, %1
+    mulps     xmm5, %2
+    mulps     xmm4, %2
+    mulps     xmm6, %2
+    mulps     %1, %2
+    movups    [rsi + %3], xmm5
+    movups    [rsi + %3 + 16], xmm4
+    movups    [rsi + %3 + 32], xmm6
+    movups    [rsi + %3 + 48], %1
+%endmacro
+
+; ----------------------------------------------------------------------------
+; void dequant_row_q4_0(const void *row_ptr, float *out, uint64 K)
+; rdi = row_ptr, rsi = out, rdx = K (multiple of 64). w = (c - 8) * d, the
+; same bytes as the AVX kernels.
+; ----------------------------------------------------------------------------
+dequant_row_q4_0:
+    mov     r8, rdx
+    shr     r8, 1
+    add     r8, rdi                     ; scales_ptr = row_ptr + K/2
+    mov     rcx, rdx
+    shr     rcx, 6                      ; groups = K / 64
+    movdqa  xmm15, [rel q4_mask0fb]
+    movdqa  xmm14, [rel q4_eightb]
+    xor     eax, eax                    ; g = 0
+.lp:
+    cmp     rax, rcx
+    jae     .done
+    movd    xmm12, [r8 + rax*4]         ; blocks 2g and 2g+1 fp16 scales
+    pxor    xmm13, xmm13
+    punpcklwd xmm12, xmm13
+    H2F4    xmm12, xmm8, xmm9
+    movaps  xmm13, xmm12
+    shufps  xmm12, xmm12, 0x00          ; d_A
+    shufps  xmm13, xmm13, 0x55          ; d_B
+    mov     r9, rax
+    shl     r9, 5                       ; g * 32 (packed offset)
+    movdqu  xmm0, [rdi + r9]
+    movdqu  xmm2, [rdi + r9 + 16]
+    movdqa  xmm1, xmm0
+    movdqa  xmm3, xmm2
+    psrlw   xmm1, 4
+    psrlw   xmm3, 4
+    pand    xmm0, xmm15
+    pand    xmm1, xmm15
+    pand    xmm2, xmm15
+    pand    xmm3, xmm15
+    psubb   xmm0, xmm14                 ; block A, elements 0..15
+    psubb   xmm1, xmm14                 ; block B, elements 0..15
+    psubb   xmm2, xmm14                 ; block A, elements 16..31
+    psubb   xmm3, xmm14                 ; block B, elements 16..31
+    mov     r10, rax
+    shl     r10, 8                      ; g * 256 (out byte offset, 64 floats)
+    add     rsi, r10
+    Q4DQ16  xmm0, xmm12, 0
+    Q4DQ16  xmm2, xmm12, 64
+    Q4DQ16  xmm1, xmm13, 128
+    Q4DQ16  xmm3, xmm13, 192
+    sub     rsi, r10
+    inc     rax
+    jmp     .lp
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
 ; float dot_f32_avx2(const float *a, const float *b, uint64 n) -> xmm0
 ; rdi = a, rsi = b, rdx = n (multiple of 32). Same 8-lane x 4-accumulator
 ; structure and reduction order as the AVX kernel (xmm lo/hi pairs).
@@ -611,10 +913,21 @@ h2f_7f800000:   times 4 dd 0x7F800000
 h2f_2p112:      times 4 dd 0x77800000       ; 2^112
 q8_f127:        dd 127.0
 q8_inv_127:     dd 0.007874015748031496     ; 1.0f / 127.0f
+align 16
+q4_mask0fw:     times 8 dw 0x000F
+q4_eightw:      times 8 dw 8
+q4_mask0fb:     times 16 db 0x0F
+q4_eightb:      times 16 db 8
+align 8
+q8_xw_ptr:      dq q8_xw                ; for unit tests (test_q4)
+q8_xs_ptr:      dq q8_xs
 
 section .bss
 alignb 64
 g_fp16_scales: resd 1
+g_wtype:       resd 1                   ; 0 = Q8_0, 1 = Q4_0
+alignb 8
+q8b_n:         resq 1                   ; always 0
 alignb 64
 q8_xw:        resb Q8_MAX_K * 2
 alignb 64

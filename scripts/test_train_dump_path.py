@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check --dump-debug directory lengths through the Mini-GPT CLI."""
+"""Check --dump-debug directory lengths and output errors through the Mini-GPT CLI."""
 
 from pathlib import Path
 import subprocess
@@ -47,6 +47,41 @@ class DumpPathTests(unittest.TestCase):
         result = self.train(self.dump_dir(600))
         self.assertEqual(result.returncode, 8, result.stderr)
         self.assertIn(b"--dump-debug path", result.stderr)
+
+    def check_dump_failure(self, dump, failing_path):
+        result = self.train(dump)
+        self.assertEqual(result.returncode, 5, result.stdout)
+        self.assertEqual(result.stderr,
+                         b"error: --dump-debug failed to write " + bytes(failing_path) + b"\n")
+        self.assertNotIn(b"[asm-gpt-train] done:", result.stdout)
+
+    def test_conflict_stops_dump_at_each_stage(self):
+        for target, later in (("meta.bin", "init_weights.bin"),
+                              ("step0_grads.bin", "losses.bin"),
+                              ("lrs.bin", "final_weights.bin")):
+            with self.subTest(target=target):
+                dump = self.root / target
+                conflict = dump / target
+                conflict.mkdir(parents=True)
+                marker = conflict / "keep"
+                marker.write_bytes(b"existing output")
+                self.check_dump_failure(dump, conflict)
+                self.assertEqual(marker.read_bytes(), b"existing output")
+                self.assertFalse((dump / later).exists())
+
+    def test_missing_parent_is_reported(self):
+        dump = self.root / "missing" / "dump"
+        self.check_dump_failure(dump, dump)
+        self.assertFalse(dump.exists())
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_failed_write_is_reported(self):
+        dump = self.root / "dump"
+        dump.mkdir()
+        target = dump / "losses.bin"
+        target.symlink_to("/dev/full")
+        self.check_dump_failure(dump, target)
+        self.assertFalse((dump / "lrs.bin").exists())
 
 
 if __name__ == "__main__":

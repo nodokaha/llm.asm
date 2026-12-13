@@ -168,7 +168,10 @@
 %define DF_STACK_SIZE       16384
 %define CMDLINE_BUF_SIZE    1024
 %define LINE_BUF_SIZE       512
+%define SHELL_LINE_BUF_SIZE 1024
+%define EVAL160_MAX_FRAMES  256
 %define ASM_SRC_MAX         32768
+%define CONSOLE_LINE_TOO_LONG -2
 
 ; --- Stage 2.2: 160x120 Scaled Back-Buffer ("1 Call = 1 Frame") Mode ---
 %define FB160_WIDTH         160
