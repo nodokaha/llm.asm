@@ -382,7 +382,7 @@ bool guest_write_gva(uint64_t guest_cr3, uint64_t gva, const void *src, size_t l
 int x86_decode_len(const uint8_t *code, int max_len);
 
 // ---------------------------------------------------------------------------
-// Stage 1 deterministic surgeon (hv/surgeon_vmx.c)
+// Surgeon (hv/surgeon_vmx.c): deterministic oracle/fallback + gated LLM
 //
 // Everything the surgeon needs about a fault, gathered by vmx.c from the
 // VMCS and the VM-exit frame (the surgeon itself never touches VMREAD).
@@ -425,5 +425,11 @@ typedef struct __attribute__((packed)) {
 
 int      surgeon_vmx_handle_fault(const VmxFaultInfo *info, GuestRegs *regs);
 uint32_t surgeon_vmx_get_heal_count(void);
+// LLM integration (Stage 2 HV): init probes the NVDIMM .r1m window and
+// returns false (deterministic fallback) when no model is present.
+bool     surgeon_vmx_llm_init(void);
+bool     surgeon_vmx_llm_is_ready(void);
+uint32_t surgeon_vmx_get_llm_applied(void);
+uint32_t surgeon_vmx_get_llm_rejected(void);
 void     surgeon_vmx_set_hint(const VmxContextHint *hint);
 void     surgeon_vmx_redraw_hud(void);

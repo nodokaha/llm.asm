@@ -1,5 +1,9 @@
 // ============================================================================
-// hv/llm_engine.c — Freestanding AVX2 + FMA + F16C MiniCPM5-2B Q4_K_M Engine
+// hv/llm_engine.c — Freestanding AVX2 + FMA + F16C MiniCPM5 Q4_K_M Engine
+// VMX-port change (2026-12-14): q_dim/head_dim are derived from the q/k
+// tensor shapes instead of assuming q_dim == dim (true for the 2B, false
+// for the 1B: dim=1536, head_dim=128, q_dim=2048). Attention output gets
+// its own q_dim-sized buffer. Everything else is upstream as-is.
 // Zero libc, zero libm, runs identically in host unit tests and bare-metal Ring -1!
 // ============================================================================
 #include "llm_engine.h"
@@ -438,15 +442,33 @@ bool r1_llm_init(R1LlmState *st, const void *model_base, void *arena_64mb, R1Par
         ptr += (size_t)(count) * sizeof(float); \
     } while (0)
 
-    uint32_t kv_dim = h->n_kv_heads * h->head_dim;
+    // Derive q_dim/head_dim/kv_dim from layer-0 tensor shapes. Tensor
+    // order: 0=embed, 1=out_norm, 2=output, then per layer 9 tensors
+    // (attn_norm, q, k, v, o, ffn_norm, gate, up, down).
+    {
+        const R1MTensorDesc *q_td = &st->tdescs[3 + 1];
+        const R1MTensorDesc *k_td = &st->tdescs[3 + 2];
+        uint32_t q_row = (h->dim >> 8) *
+            (q_td->dtype == R1M_DTYPE_Q6K ? sizeof(BlockQ6K) : sizeof(BlockQ4K));
+        uint32_t k_row = (h->dim >> 8) *
+            (k_td->dtype == R1M_DTYPE_Q6K ? sizeof(BlockQ6K) : sizeof(BlockQ4K));
+        if (q_row == 0 || k_row == 0 || h->n_heads == 0) return false;
+        st->q_dim = (int)(q_td->nbytes / q_row);
+        uint32_t kv_rows = k_td->nbytes / k_row;
+        if (st->q_dim <= 0 || (st->q_dim % (int)h->n_heads) != 0) return false;
+        st->head_dim = st->q_dim / (int)h->n_heads;
+        if (kv_rows != h->n_kv_heads * (uint32_t)st->head_dim) return false;
+    }
+    uint32_t kv_dim = h->n_kv_heads * (uint32_t)st->head_dim;
     ALLOC_F32(st->k_cache,  (size_t)h->n_layers * R1M_MAX_SEQ * kv_dim);
     ALLOC_F32(st->v_cache,  (size_t)h->n_layers * R1M_MAX_SEQ * kv_dim);
-    ALLOC_F32(st->rope_cos, (size_t)R1M_MAX_SEQ * (h->head_dim / 2));
-    ALLOC_F32(st->rope_sin, (size_t)R1M_MAX_SEQ * (h->head_dim / 2));
+    ALLOC_F32(st->rope_cos, (size_t)R1M_MAX_SEQ * (st->head_dim / 2));
+    ALLOC_F32(st->rope_sin, (size_t)R1M_MAX_SEQ * (st->head_dim / 2));
     ALLOC_F32(st->x,        h->dim);
     ALLOC_F32(st->xb,       h->dim);
     ALLOC_F32(st->xb2,      h->dim);
-    ALLOC_F32(st->q,        h->dim);
+    ALLOC_F32(st->q,        (size_t)st->q_dim);
+    ALLOC_F32(st->attn_out, (size_t)st->q_dim);
     ALLOC_F32(st->k,        kv_dim);
     ALLOC_F32(st->v,        kv_dim);
     ALLOC_F32(st->hb,       h->ffn_dim);
@@ -456,7 +478,8 @@ bool r1_llm_init(R1LlmState *st, const void *model_base, void *arena_64mb, R1Par
     ALLOC_F32(st->bx,       (size_t)PREFILL_B * h->dim);
     ALLOC_F32(st->bxb,      (size_t)PREFILL_B * h->dim);
     ALLOC_F32(st->bxb2,     (size_t)PREFILL_B * h->dim);
-    ALLOC_F32(st->bq,       (size_t)PREFILL_B * h->dim);
+    ALLOC_F32(st->bq,       (size_t)PREFILL_B * (size_t)st->q_dim);
+    ALLOC_F32(st->battn,    (size_t)PREFILL_B * (size_t)st->q_dim);
     ALLOC_F32(st->bk,       (size_t)PREFILL_B * kv_dim);
     ALLOC_F32(st->bv,       (size_t)PREFILL_B * kv_dim);
     ALLOC_F32(st->bhb,      (size_t)PREFILL_B * h->ffn_dim);
@@ -464,10 +487,10 @@ bool r1_llm_init(R1LlmState *st, const void *model_base, void *arena_64mb, R1Par
     #undef ALLOC_F32
 
     // Precompute RoPE cos/sin table (base = 5000000.0)
-    int half = (int)(h->head_dim / 2);
+    int half = st->head_dim / 2;
     double inv_freqs[64];
     for (int i = 0; i < half; i++) {
-        inv_freqs[i] = 1.0 / hv_pow_d((double)h->rope_theta, (double)(2 * i) / (double)h->head_dim);
+        inv_freqs[i] = 1.0 / hv_pow_d((double)h->rope_theta, (double)(2 * i) / (double)st->head_dim);
     }
     for (int pos = 0; pos < R1M_MAX_SEQ; pos++) {
         for (int i = 0; i < half; i++) {
@@ -486,7 +509,8 @@ static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool co
     const int ffn_dim  = (int)h->ffn_dim;
     const int n_heads  = (int)h->n_heads;
     const int n_kv     = (int)h->n_kv_heads;
-    const int hd       = (int)h->head_dim;
+    const int hd       = st->head_dim;
+    const int q_dim    = st->q_dim;
     const int kv_dim   = n_kv * hd;
     const int kv_mul   = n_heads / n_kv;
     const int half     = hd / 2;
@@ -507,7 +531,7 @@ static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool co
         rmsnorm(st->xb, st->x, attn_norm, dim, h->rms_eps);
 
         // Q, K, V projections
-        matmul_run(st, base_t + 1, st->xb, st->q, dim,    dim);
+        matmul_run(st, base_t + 1, st->xb, st->q, q_dim,  dim);
         matmul_run(st, base_t + 2, st->xb, st->k, kv_dim, dim);
         matmul_run(st, base_t + 3, st->xb, st->v, kv_dim, dim);
 
@@ -565,7 +589,7 @@ static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool co
             for (int t = 0; t <= pos; t++) att[t] *= inv_e;
 
             // Weighted sum of V
-            float *oh = st->xb + head * hd;
+            float *oh = st->attn_out + head * hd;
             for (int i = 0; i < hd; i++) oh[i] = 0.0f;
             for (int t = 0; t <= pos; t++) {
                 const float *vh = st->v_cache + loff + (size_t)t * kv_dim + kvh * hd;
@@ -579,7 +603,7 @@ static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool co
         }
 
         // Output projection + residual
-        matmul_run(st, base_t + 4, st->xb, st->xb2, dim, dim);
+        matmul_run(st, base_t + 4, st->attn_out, st->xb2, dim, q_dim);
         for (int i = 0; i < dim; i += 8) {
             _mm256_storeu_ps(st->x + i, _mm256_add_ps(_mm256_loadu_ps(st->x + i), _mm256_loadu_ps(st->xb2 + i)));
         }
@@ -751,7 +775,8 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
     // 1. Batched prefill (PREFILL_B=16 tokens per weight pass -> 12-16x faster prefill!)
     const R1MHeader *h = st->hdr;
     const int dim = (int)h->dim, ffn_dim = (int)h->ffn_dim;
-    const int n_heads = (int)h->n_heads, n_kv = (int)h->n_kv_heads, hd = (int)h->head_dim;
+    const int n_heads = (int)h->n_heads, n_kv = (int)h->n_kv_heads, hd = st->head_dim;
+    const int q_dim = st->q_dim;
     const int kv_dim = n_kv * hd, kv_mul = n_heads / n_kv, half = hd / 2;
     const float inv_sqrt_hd = 1.0f / hv_sqrtf((float)hd);
     const size_t emb_row_bytes = (size_t)(dim >> 8) * sizeof(BlockQ4K);
@@ -770,7 +795,7 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
             const float *attn_norm = (const float *)(st->model_base + st->tdescs[base_t + 0].offset);
             for (int b = 0; b < B; b++) rmsnorm(st->bxb + (size_t)b * dim, st->bx + (size_t)b * dim, attn_norm, dim, h->rms_eps);
 
-            matmul_batch_run(st, base_t + 1, st->bxb, st->bq, B, dim,    dim);
+            matmul_batch_run(st, base_t + 1, st->bxb, st->bq, B, q_dim,  dim);
             matmul_batch_run(st, base_t + 2, st->bxb, st->bk, B, kv_dim, dim);
             matmul_batch_run(st, base_t + 3, st->bxb, st->bv, B, kv_dim, dim);
 
@@ -779,7 +804,7 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
                 int pos = p0 + b;
                 const float *rcos = st->rope_cos + pos * half;
                 const float *rsin = st->rope_sin + pos * half;
-                float *qb = st->bq + (size_t)b * dim;
+                float *qb = st->bq + (size_t)b * q_dim;
                 float *kb = st->bk + (size_t)b * kv_dim;
                 float *vb = st->bv + (size_t)b * kv_dim;
 
@@ -802,7 +827,7 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
                 hv_memcpy(st->k_cache + loff + (size_t)pos * kv_dim, kb, (size_t)kv_dim * sizeof(float));
                 hv_memcpy(st->v_cache + loff + (size_t)pos * kv_dim, vb, (size_t)kv_dim * sizeof(float));
 
-                float *ob = st->bxb + (size_t)b * dim;
+                float *ob = st->battn + (size_t)b * q_dim;
                 for (int head = 0; head < n_heads; head++) {
                     const float *qh = qb + head * hd;
                     float *att = st->att + head * R1M_MAX_SEQ;
@@ -832,7 +857,7 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
                 }
             }
 
-            matmul_batch_run(st, base_t + 4, st->bxb, st->bxb2, B, dim, dim);
+            matmul_batch_run(st, base_t + 4, st->battn, st->bxb2, B, dim, q_dim);
             for (int i = 0; i < B * dim; i += 8) {
                 _mm256_storeu_ps(st->bx + i, _mm256_add_ps(_mm256_loadu_ps(st->bx + i), _mm256_loadu_ps(st->bxb2 + i)));
             }

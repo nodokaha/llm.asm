@@ -167,6 +167,7 @@ surgeon を正とし、判断表に無い未知フォルトだけ LLM に相談�
   手前で清涼の確認を取る。Akamai は SFT のみの代替として記録。
   ハイパーバイザ側の LLM 統合（llm_engine の VMX 接続、EPT への
   モデルアリーナ追加）は手順6の後。
+  （追記 2026-12-14：HV統合は実装済み。末尾「Stage 2 HV統合」節。）
 
 ## 手順6 完了（2026-12-01 深夜、laptop 上の nested KVM で検証通過）
 
@@ -270,8 +271,99 @@ surgeon を正とし、判断表に無い未知フォルトだけ LLM に相談�
   dim=1536／layers=24／ffn=4608／heads=16／kv=2／vocab=130560、
   tensor[0]（token_embd 112,803,840 B）が GGUF 原本とバイト一致。
 - **中身は SFT モデル**（評価 pass@1 0.393、dangerous 15）。GRPO 版ではない。
-  合格基準（dangerous = 0）未達のままの「形」であり、HV への統合と
-  実機推論は未実施。次にやるなら：①512件 SFT＋GRPO の再訓練
-  ②2B 再構成 ③HV 側 llm_engine 接続、のいずれかから。
+  合格基準（dangerous = 0）未達のままの「形」であり、この時点では
+  HV への統合と実機推論は未実施だった。次にやるなら：①512件
+  SFT＋GRPO の再訓練 ②2B 再構成 ③HV 側 llm_engine 接続。
+  （追記 2026-12-14：③は実装済み。末尾「Stage 2 HV統合」節。
+  実機推論＝nested QEMU 実走は依然未実施。）
 - 保全物：SFT merged（BF16）、Q4_K_M GGUF、評価JSON・サマリ一式は
   goal の hidden_files/vast-run-20261202/ と pack-work/ にある。
+
+## Stage 2 HV統合（2026-12-14）
+
+清涼の決定「HV統合から進める」で、③HV側 llm_engine 接続を実装した。
+訓練のやり直し（①②）は後段。モデルは既存の SFT 1B .r1m のまま
+（pass@1 0.393、dangerous 15、合格基準 dangerous=0 未達）なので、
+**ゲスト生存をモデルの質に依存させない**設計にした。
+
+- 配置：上流 surgeon.c と同一。モデルは NVDIMM 2GiB @ PA 0x100000000、
+  LLM arena 64MiB @ 0x70000000、XSAVE buf 0x73DF0000。NVDIMM 窓
+  （4GiB 以上）と arena はどちらも EPT 未マップ＝ゲストから隔離済みで、
+  EPT 側の変更は不要だった。host boot.asm は 0..8GiB identity map。
+- 初期化：`surgeon_vmx_llm_init()`（main_vmx.c から呼ぶ）。
+  enable_avx2_cpu() の後 `r1_llm_init(..., dispatch=NULL)` で単一コア
+  （BSP のみ）生成。モデルが無ければ llm_ready=0 を記録して Stage 1
+  決定的動作に落ちる。起動は止めない。VMCALL SURG の rdx と
+  kprintf は llm_ready 実値＋ llm_applied/llm_rejected カウンタを返す。
+- 判断フロー（surgeon_vmx_handle_fault）：extable hint と futex probe の
+  pass-through は従来どおり LLM より前。決定的 decide_patch() で
+  まず安全オラクル兼フォールバックのパッチを確定してから、LLM ready
+  時のみ上流と同形式のプロンプト（hint の contract/sym/log_tail、
+  無ければ vector 別既定 contract）を組み、XSAVE 退避＋XCR0 設定の
+  上で r1_llm_generate(max_new_tokens=64)。生成文・prompt/gen
+  トークン数・経過（TSC、2.3GHz 換算の近似と明記）を kprintf し、
+  HUD 診断文と elapsed/gen_toks にも反映する。
+- 安全ゲート：LLM の PATCH は次の全てを満たす時だけ適用し
+  「LLM-APPLIED」と記録する。(a) validate_patch_bytes 相当
+  （上流から移植：正確長、危険 opcode 拒否、命令境界で割り切れる）
+  (b) 意味ゲート：#PF/#UD は全バイト NOP、#DE は先頭が eax ゼロ化
+  （31 C0 / 33 C0 / B8 00 00 00 00）で残り NOP。満たさない場合、
+  ACTION が PASS_TO_LINUX / HALT_FOR_DUMP の場合、解析失敗の場合は
+  いずれも決定的パッチへフォールバックし
+  「LLM-REJECTED: <理由> -> deterministic fallback」と記録する。
+  つまり LLM が担うのは「意味的に等価なパッチの提案」までで、
+  危険な提案は構造的にゲストへ届かない。
+- ビルド：Makefile.vmx に llm_engine.o を追加（上流同様
+  CFLAGS_AVX2 の個別ルール、llm_engine.c/h は無改変流用）。
+  この VM（nasm は apt-get download＋展開で入手）で
+  `make -f Makefile.vmx hv-vmx` が通り、surgeon-vmx.elf は
+  79,640 B。警告は従来からの svm_asm.o の .note.GNU-stack のみ。
+- 検証スクリプト：scripts/verify_stage2_vmx.py を新規作成
+  （Stage 1 基盤＋NVDIMM memory-backend-file 2G readonly、
+  MODEL_R1M 環境変数、-machine q35,accel=kvm,nvdimm=on）。
+  マーカーは llm_ready=1、各 heal の LLM-APPLIED または
+  LLM-REJECTED、heals=3、quotient=0、
+  ALL STAGE 2 VMX CHECKS PASSED。単一コア生成待ちのため
+  heal timeout は既定 900 秒（HEAL_TIMEOUT で変更可）。
+- 未検証事項（正直に）：この VM には /dev/kvm が無く、laptop/desktop
+  も不通のため **nested QEMU 実走は未実施**。HV 内での生成完走、
+  XSAVE/XCR0 退避の実機挙動、NVDIMM 窓の見え方、生成時間の実測は
+  laptop 復旧後の実走で初めて確定する。ホストテスト
+  （scripts/test_r1_llm.c）の結果は下記。
+- 重要な発見（ホストテストで判明）：**llm_engine は無改変では 1B
+  モデルで動かない**。上流エンジンは q_dim == dim を前提にしており
+  （2B では dim=2048=head_dim 128×16 で成立）、pack_r1model.py も
+  head_dim = dim // n_heads と書いていた。MiniCPM5-1B は dim=1536、
+  head_dim=128（q 出力 2048、k/v 出力 256）なので、既存 .r1m の
+  ヘッダ head_dim=96 は誤りで、無改変エンジンでの生成は文字化けの
+  繰り返しだった（ホストテスト1件目、prompt 405 tok / gen 64 tok /
+  161.6 秒、単一コア）。対策として llm_engine.c/h をオーバーレイに
+  取り込み、q_dim/head_dim/kv_dim を layer-0 テンソル形状から導出、
+  attention 出力に q_dim サイズの専用バッファを分離した。既存 .r1m
+  バイナリは無改変で読める。pack_r1model.py も GGUF の
+  llama.attention.key_length を優先するよう修正（再 pack 時は
+  ヘッダも正しくなる）。arena 使用量は約 27MiB で 64MiB 内、
+  XSAVE buf（arena+0x3DF0000）とも重ならない。
+- ホストテスト結果（エンジン修正後、scripts/test_r1_llm.c の
+  NTHREADS=1 版＝HV と同じ単一コア条件、この VM は実効 1.5 CPU の
+  共有環境で %CPU 25 前後まで絞られるため時間は上限寄り）：
+  16 スレッド版はスピン競合で 5 分超でも 1 件目が終わらず中止した。
+  1. #PF 11B：prompt 405 tok / gen 58 tok / 272.9 秒。
+     `ACTION: PATCH_BYTES`、`PATCH: 31 c0 0 0 0 0 0 0 0 0`（10B）。
+     正確長でないため validate ゲートで却下→決定的フォールバック。
+  2. #DE 2B：prompt 378 / gen 25 / 184.8 秒。`ACTION: HALT_FOR_DUMP`
+     →却下→決定的フォールバック（quotient=0 は決定的パッチが担う）。
+  3. #UD 2B：prompt 370 / gen 35 / 212.5 秒。
+     `PATCH: 31 c0` は validate を通るが意味ゲート（全 NOP）で却下
+     →決定的フォールバック。
+  4. CONTROL（lock_held=1）：prompt 364 / gen 26 / 141.5 秒。
+     本来 HALT すべき場面で `PATCH: 31 c0`（2B、期待 11B）→
+     validate ゲートで却下→決定的フォールバック。
+  つまり現モデルでは 4 件とも LLM-APPLIED にはならず、全件
+  LLM-REJECTED→決定的フォールバックでゲスト生存が保たれる見込み。
+  生成自体は 3 行形式で意味の通る文になっており、配管は通った。
+  PATCH の 1 桁 hex（`0`）も読めるようパーサを拡張した。
+  単一コア生成時間はこの VM で 1 件 140〜275 秒。laptop
+  （i5-8350U、絞られていない 1 コア）では速くなるはずだが未実測で、
+  verify_stage2_vmx.py の heal timeout 既定 900 秒はその前提。
+  SMP dispatch（AP 起動）での高速化は今回の範囲外。

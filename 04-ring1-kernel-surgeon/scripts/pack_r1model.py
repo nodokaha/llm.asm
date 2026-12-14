@@ -59,7 +59,10 @@ def main():
     ffn_dim = int(r.get_field("llama.feed_forward_length").contents())
     n_heads = int(r.get_field("llama.attention.head_count").contents())
     n_kv_heads = int(r.get_field("llama.attention.head_count_kv").contents())
-    head_dim = dim // n_heads
+    # head_dim is NOT always dim//n_heads (MiniCPM5-1B: dim=1536,
+    # heads=16, head_dim=128). Prefer the GGUF key_length field.
+    _kl = r.get_field("llama.attention.key_length")
+    head_dim = int(_kl.contents()) if _kl is not None else dim // n_heads
     rms_eps = float(r.get_field("llama.attention.layer_norm_rms_epsilon").contents())
     rope_theta = float(r.get_field("llama.rope.freq_base").contents())
     vocab_size = int(tmap["output.weight"].shape[1])

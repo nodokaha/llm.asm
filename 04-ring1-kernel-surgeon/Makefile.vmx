@@ -1,5 +1,5 @@
 # ============================================================================
-# Makefile.vmx — Intel VMX (Stage 1) build for the Ring -1 Kernel Surgeon
+# Makefile.vmx — Intel VMX build for the Ring -1 Kernel Surgeon
 #
 # Sibling of the original Makefile (AMD SVM). Same flags, same linker
 # script, same pattern rules; only the object list and the output name
@@ -8,17 +8,20 @@
 #   make -f Makefile.vmx hv-vmx   ->  build/surgeon-vmx.elf
 #   make            (original)    ->  build/surgeon.elf via `iso` etc.
 #
-# Object choices for Stage 1 VMX:
-#   IN  vmx_asm.o vmx.o ept.o main_vmx.o surgeon_vmx.o
+# Object choices for VMX:
+#   IN  vmx_asm.o vmx.o ept.o main_vmx.o surgeon_vmx.o llm_engine.o
 #                                          (the port; main_vmx.o provides
 #                                          hv_main, so main.o is OUT.
-#                                          surgeon_vmx.o is the Stage 1
-#                                          deterministic surgeon: shipped
-#                                          surgeon.c is the Stage 3 LLM
-#                                          pipeline and stays OUT)
-#   OUT npt.o smp.o ap_trampoline.o llm_engine.o surgeon.o
-#                                          (EPT replaces NPT; Stage 1 is
-#                                           BSP-only and has no LLM)
+#                                          surgeon_vmx.o is the deterministic
+#                                          oracle/fallback plus the gated LLM
+#                                          verdict path (2026-12-14); shipped
+#                                          surgeon.c is the SVM Stage 3
+#                                          pipeline and stays OUT.
+#                                          llm_engine.o is upstream, unmodified,
+#                                          built with CFLAGS_AVX2 like upstream)
+#   OUT npt.o smp.o ap_trampoline.o surgeon.o
+#                                          (EPT replaces NPT; BSP-only, so no
+#                                           SMP dispatch -- dispatch=NULL)
 #   KEPT svm_asm.o — ONLY for its generic helpers (read_msr / write_msr /
 #   cpuid_raw / read_tsc / flush_host_tlb), which vmx.c and ept.c use.
 #   svm_vmrun() inside it is dead code in this build: linked, never called.
@@ -41,6 +44,11 @@ CFLAGS_NOFPU := -m64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
                 -mcmodel=small -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mno-avx \
                 -O2 -Wall -Wextra -Werror -std=gnu11 -I$(HV_DIR)
 
+# llm_engine.o only (same as upstream Makefile): AVX2/FMA/F16C kernels.
+CFLAGS_AVX2  := -m64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+                -mcmodel=small -mno-red-zone -mavx2 -mfma -mf16c \
+                -O3 -Wall -Wextra -Werror -std=gnu11 -I$(HV_DIR)
+
 AFLAGS  := -f elf64
 LDFLAGS := -m elf_x86_64 -nostdlib -T $(HV_DIR)/linker.ld -z max-page-size=0x1000
 
@@ -56,6 +64,7 @@ HV_OBJS_VMX := \
 	$(HV_BLD)/x86_decode.o \
 	$(HV_BLD)/linux_boot.o \
 	$(HV_BLD)/vmx.o \
+	$(HV_BLD)/llm_engine.o \
 	$(HV_BLD)/surgeon_vmx.o \
 	$(HV_BLD)/main_vmx.o
 
@@ -68,6 +77,9 @@ $(HV_BLD):
 
 $(HV_BLD)/%.o: $(HV_DIR)/%.asm | $(HV_BLD)
 	$(NASM) $(AFLAGS) $< -o $@
+
+$(HV_BLD)/llm_engine.o: $(HV_DIR)/llm_engine.c $(HV_DIR)/*.h | $(HV_BLD)
+	$(CC) $(CFLAGS_AVX2) -c $< -o $@
 
 $(HV_BLD)/%.o: $(HV_DIR)/%.c $(HV_DIR)/*.h | $(HV_BLD)
 	$(CC) $(CFLAGS_NOFPU) -c $< -o $@

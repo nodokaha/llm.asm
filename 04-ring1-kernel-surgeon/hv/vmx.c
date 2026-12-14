@@ -666,9 +666,12 @@ int vmx_handle_exit(VmxFrame *f) {
             f->rax = 0x4F4B5F52494E4731ULL;  // "1GNIR_OK" (same as SVM build)
             f->g.rbx = surgeon_vmx_get_heal_count();
             f->g.rcx = 1;                    // l1_cores: BSP only in this port
-            f->g.rdx = 0;                    // llm_ready: Stage 1 has no LLM
-            kprintf("[VMCALL] Status: heals=%u l1_cores=1 llm_ready=0 pf_pass=%lu\n",
-                    surgeon_vmx_get_heal_count(), g_pf_reinjected);
+            f->g.rdx = surgeon_vmx_llm_is_ready() ? 1 : 0;   // llm_ready
+            kprintf("[VMCALL] Status: heals=%u l1_cores=1 llm_ready=%u llm_applied=%u llm_rejected=%u pf_pass=%lu\n",
+                    surgeon_vmx_get_heal_count(),
+                    surgeon_vmx_llm_is_ready() ? 1U : 0U,
+                    surgeon_vmx_get_llm_applied(),
+                    surgeon_vmx_get_llm_rejected(), g_pf_reinjected);
         } else if (cmd == 0x53555248ULL) {   // "SURH": HUD redraw
             surgeon_vmx_redraw_hud();
             f->rax = 0;

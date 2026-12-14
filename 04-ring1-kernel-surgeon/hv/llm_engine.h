@@ -71,14 +71,22 @@ typedef struct {
     float *x;             // [dim]
     float *xb;            // [dim]
     float *xb2;           // [dim]
-    float *q;             // [dim]
+    float *q;             // [q_dim]  (q_dim = n_heads * head_dim, may != dim)
+    float *attn_out;      // [q_dim]
     float *k;             // [kv_dim]
     float *v;             // [kv_dim]
     float *hb;            // [ffn_dim]
     float *hb2;           // [ffn_dim]
     float *att;           // [n_heads * R1M_MAX_SEQ]
     float *logits;        // [vocab_size]
-    float *bx, *bxb, *bxb2, *bq, *bk, *bv, *bhb, *bhb2;
+    float *bx, *bxb, *bxb2, *bq, *bk, *bv, *bhb, *bhb2, *battn;
+
+    // Derived from tensor shapes at init (see llm_engine.c): MiniCPM5-1B
+    // has dim=1536 but head_dim=128, so q_dim=2048 != dim. The packed
+    // header's head_dim was dim/n_heads (=96) for that model, which made
+    // every projection read the wrong rows and generation was garbage.
+    int q_dim;
+    int head_dim;
 
     R1ParallelDispatch dispatch;
     bool ready;

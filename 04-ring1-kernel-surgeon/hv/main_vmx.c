@@ -12,11 +12,12 @@
 //                                          vmx_run_guest, next to VMCS setup)
 //   npt_init() -> NPT root PA             ept_init() -> EPTP value
 //   setup_guest_vmcb() + VMRUN loop       vmx_run_guest() in vmx.c
-//   r1_smp_init(24)                       -- dropped: BSP only in Stage 1
-//   surgeon_llm_init()                    -- dropped: Stage 1 has no LLM
-//   surgeon_handle_fault() in exit loop   -- inside vmx.c as vmx_fault_hook,
-//                                            still re-injecting only; wiring
-//                                            surgeon.c is the next step
+//   r1_smp_init(24)                       -- dropped: BSP only (single core)
+//   surgeon_llm_init()                    surgeon_vmx_llm_init(): .r1m in
+//                                         the NVDIMM window, dispatch=NULL;
+//                                         no model -> deterministic fallback
+//   surgeon_handle_fault() in exit loop   -- inside vmx.c, calling
+//                                         surgeon_vmx_handle_fault()
 //
 // The guest-visible contract is unchanged: mb2_parse / fb_init /
 // linux_prepare_guest are the original files, and Linux is entered at
@@ -33,7 +34,7 @@
 void hv_main(uint64_t magic, uint64_t mbi_addr) {
     serial_init();
     kprintf("\n====================================================================\n");
-    kprintf("  RING -1 KERNEL SURGEON (Stage 1: Bare-Metal Intel VMX, no LLM)\n");
+    kprintf("  RING -1 KERNEL SURGEON (Bare-Metal Intel VMX + gated .r1m LLM)\n");
     kprintf("====================================================================\n");
 
     BootAssets assets;
@@ -47,9 +48,14 @@ void hv_main(uint64_t magic, uint64_t mbi_addr) {
     fb_init(&assets.fb);
     assets.fb = g_fb;
 
-    // BSP only, no LLM: the banner's second argument is the original
-    // "Stage1 Fallback" path of fb_draw_boot_banner().
-    fb_draw_boot_banner(1, false);
+    // LLM probe (non-fatal): with a .r1m in the NVDIMM window the LLM
+    // verdict is gated before applying; without one we run the exact
+    // Stage 1 deterministic path.
+    bool llm_ok = surgeon_vmx_llm_init();
+    kprintf("[HV] LLM %s (single-core, safety-gated; deterministic fallback always armed)\n",
+            llm_ok ? "READY" : "absent -- deterministic fallback only");
+    // BSP only; banner shows LLM-active vs fallback from the real probe.
+    fb_draw_boot_banner(1, llm_ok);
 
     if (!vmx_available()) return;
 
@@ -70,5 +76,7 @@ void hv_main(uint64_t magic, uint64_t mbi_addr) {
                   guest_init.guest_gdtr_limit, guest_init.guest_rsp,
                   eptp);
 
-    kprintf("[HV] Hypervisor halted cleanly (Stage 1 VMX).\n");
+    kprintf("[HV] Hypervisor halted cleanly (VMX, llm_ready=%u llm_applied=%u llm_rejected=%u).\n",
+            surgeon_vmx_llm_is_ready() ? 1U : 0U,
+            surgeon_vmx_get_llm_applied(), surgeon_vmx_get_llm_rejected());
 }
